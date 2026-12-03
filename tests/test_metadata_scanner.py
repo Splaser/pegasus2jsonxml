@@ -1,8 +1,10 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
 
-from Tools.export_to_json import _build_game_json
+from Tools.export_to_json import _build_game_json, export_platform_to_json
+from Tools.json_to_metadata import json_to_metadata
 from Tools.metadata_scanner import parse_pegasus_metadata
 
 
@@ -132,6 +134,51 @@ class DefaultAssetsTests(unittest.TestCase):
         )
         self.assertEqual(game["publisher"], "Sunsoft")
         self.assertEqual(game["players"], "1-2")
+
+    def test_export_resolves_media_from_card_and_preserves_valid_overrides(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            metadata = root / "metadata.pegasus.txt"
+            metadata.write_text(
+                "collection: PS2\n\n"
+                "game: 梦幻骑士5\n"
+                "file: Growlanser Heritage of War.chd\n"
+                "assets.box_front: media/112/boxfront.png\n"
+                "assets.logo: media/112/logo.png\n\n"
+                "game: 星之海洋3\n"
+                "files:\n  Star Ocean 3 Disc A.iso\n  Star Ocean 3 Disc B.iso\n\n"
+                "game: 已有自定义媒体\n"
+                "files:\n  disks/Game Disc A.chd\n  disks/Game Disc B.chd\n"
+                "assets.box_front: media/990/cover.jpg\n",
+                encoding="utf-8",
+            )
+            card = root / "card" / "PS2"
+            for name in (
+                "Growlanser Heritage of War/boxFront.png",
+                "Growlanser Heritage of War/logo.png",
+                "Star Ocean 3/logo.png",
+                "disks/boxFront.png",
+                "990/cover.jpg",
+            ):
+                file = card / "media" / name
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_bytes(b"fixture")
+
+            json_path = export_platform_to_json(
+                "ps2", "PS2", str(metadata), out_root=str(root / "jsondb"), media_root=card,
+            )
+            games = json.loads(Path(json_path).read_text(encoding="utf-8"))["games"]
+            self.assertEqual(games[0]["assets"], {
+                "box_front": "media/Growlanser Heritage of War/boxFront.png",
+                "logo": "media/Growlanser Heritage of War/logo.png",
+            })
+            self.assertEqual(games[1]["assets"], {"logo": "media/Star Ocean 3/logo.png"})
+            self.assertEqual(games[2]["assets"], {"box_front": "media/990/cover.jpg"})
+
+            generated = json_to_metadata("ps2", json_path, str(root / "export"))
+            _, roundtrip = parse_pegasus_metadata(generated, infer_assets=False)
+            self.assertEqual(roundtrip[1]["assets"], games[1]["assets"])
+            self.assertEqual(roundtrip[2]["assets"], games[2]["assets"])
 
 
 if __name__ == "__main__":

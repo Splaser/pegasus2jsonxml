@@ -197,7 +197,7 @@ def _finalize_multiline_prop(
             target[key.replace("-", "_")] = text
 
 
-def parse_pegasus_metadata(path: str) -> Tuple[Dict, List[Dict]]:
+def parse_pegasus_metadata(path: str, *, infer_assets: bool = True) -> Tuple[Dict, List[Dict]]:
     """
     解析 Pegasus metadata 文件，返回 (header, games)。
 
@@ -309,7 +309,8 @@ def parse_pegasus_metadata(path: str) -> Tuple[Dict, List[Dict]]:
                             if "file" not in current_game or not current_game["file"]:
                                 current_game["file"] = roms[0]
 
-                        _ensure_default_assets(current_game)
+                        if infer_assets:
+                            _ensure_default_assets(current_game)
                         games.append(current_game)
 
 
@@ -430,7 +431,8 @@ def parse_pegasus_metadata(path: str) -> Tuple[Dict, List[Dict]]:
             if "file" not in current_game or not current_game["file"]:
                 current_game["file"] = roms[0]
 
-        _ensure_default_assets(current_game)
+        if infer_assets:
+            _ensure_default_assets(current_game)
         games.append(current_game)
 
 
@@ -481,24 +483,18 @@ def _infer_default_media_base(game_dict: Dict) -> Optional[str]:
     return first_path.stem or first_path.name
 
 
-def _ensure_default_assets(game_dict: Dict) -> None:
-    """
-    确保每个 game 都有 assets 字段。
-    如果 metadata 里没写 assets，就按照约定：
-        单文件：media/{rom_stem}/boxfront.png / logo.png / video.mp4
-        多文件：media/{first_rom_parent}/boxfront.png / logo.png / video.mp4
-    自动补上。
-    """
-    # 已经有 assets，就不动
-    if "assets" in game_dict and game_dict["assets"]:
-        return
-
+def default_game_assets(game_dict: Dict) -> Dict[str, str]:
     media_base = _infer_default_media_base(game_dict)
     if not media_base:
-        return
+        return {}
 
-    game_dict["assets"] = {
+    return {
         "box_front": f"media/{media_base}/boxfront.png",
         "logo":      f"media/{media_base}/logo.png",
         "video":     f"media/{media_base}/video.mp4",
     }
+
+
+def _ensure_default_assets(game_dict: Dict) -> None:
+    if not game_dict.get("assets") and (assets := default_game_assets(game_dict)):
+        game_dict["assets"] = assets

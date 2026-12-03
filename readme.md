@@ -197,6 +197,14 @@ python .\scan_ignore_files.py --json-root jsondb --apply
 
 项目当前采用的 media 规则：
 
+如果先把 TF 卡的配置复制到本地 `Resource`，导出时可指定卡上的实际媒体目录。
+
+```powershell
+python .\main.py ps2 --media-root 'F:\roms'
+```
+
+脚本优先保留卡上有效的显式 `assets.*`，并用卡上真实的文件名补充或修复路径。单盘以 ROM 文件名去掉扩展名作为主要目录名。多盘可共用经过检查的媒体目录。需要显式指定的路径会写进生成的 Pegasus 配置。
+
 #### 单层 ROM
 
 ```text

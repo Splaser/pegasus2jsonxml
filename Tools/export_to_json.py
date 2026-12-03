@@ -9,13 +9,14 @@ from __future__ import annotations
 import hashlib
 import os
 import json
+import re
 from pathlib import Path, PurePosixPath
 
 from typing import Dict, List, Optional
 
 from pegasus_alias_rewrite import rewrite_json_obj
 
-from .metadata_scanner import parse_pegasus_metadata, extract_libretro_core, normalize_launch_block
+from .metadata_scanner import default_game_assets, parse_pegasus_metadata, extract_libretro_core, normalize_launch_block
 from .rom_scanner import HEADER_BYTES, RomHasher
 
 GAME_PASSTHROUGH_FIELDS = (
@@ -28,60 +29,61 @@ GAME_PASSTHROUGH_FIELDS = (
 )
 
 
-def _normalize_assets_media_dir(
-    assets: Dict,
-    file_name: Optional[str],
-    roms: Optional[List[str]] = None,
-) -> Dict:
-    """
-    Normalize legacy numeric media directories.
+MEDIA_FILENAMES = {
+    "box_front": ("boxfront.png", "boxfront.jpg", "box_front.png", "box_front.jpg", "boxart2d.png", "boxart2d.jpg"),
+    "logo": ("logo.png", "logo.jpg", "wheel.png", "wheel.jpg"),
+    "video": ("video.mp4", "video.webm", "video.avi"),
+}
+DISC_SUFFIX = re.compile(r"\s*(?:\(disc\s+[a-z0-9]+\)|disc\s+[a-z0-9]+)$", re.IGNORECASE)
 
-    Single-file entries use the ROM stem; multi-file entries below a common
-    directory use that parent directory.
-    """
-    if not isinstance(assets, dict) or not file_name:
-        return assets
 
-    normalized_file = file_name.replace("\\", "/")
-    file_path = PurePosixPath(normalized_file)
-    media_base = file_path.stem or file_path.name
+def _media_candidates(game: Dict) -> List[str]:
+    roms = game.get("roms") or [game.get("file")]
+    paths = [PurePosixPath(rom.replace("\\", "/")) for rom in roms if rom]
+    names = [path.stem for path in paths]
+    if len(paths) > 1:
+        group_names = {DISC_SUFFIX.sub("", path.stem).strip() for path in paths}
+        if len(group_names) == 1 and group_names != {paths[0].stem}:
+            names.extend(group_names)
+        parents = {path.parts[0] if len(path.parts) > 1 else "" for path in paths}
+        if len(parents) == 1:
+            names.extend(parents)
+    names.append(game.get("game"))
+    return list(dict.fromkeys(name for name in names if name))
 
-    valid_roms = [
-        rom.replace("\\", "/").strip()
-        for rom in (roms or [])
-        if isinstance(rom, str) and rom.strip()
-    ]
-    if len(valid_roms) > 1:
-        first_path = PurePosixPath(valid_roms[0])
-        if len(first_path.parts) >= 2:
-            media_base = first_path.parts[0]
 
-    new_assets: Dict = {}
-    for k, v in assets.items():
-        if not isinstance(v, str):
-            new_assets[k] = v
+def _resolve_game_assets(game: Dict, media_dirs: Dict[str, Path] | None) -> Dict:
+    configured = game.get("assets") or {}
+    if media_dirs is None:
+        return configured or default_game_assets(game)
+
+    found: Dict = {}
+    for name in _media_candidates(game):
+        folder = media_dirs.get(name.casefold())
+        if not folder:
             continue
+        files = {entry.name.casefold(): entry.name for entry in sorted(folder.iterdir()) if entry.is_file()}
+        for key, filenames in MEDIA_FILENAMES.items():
+            for filename in filenames:
+                if filename in files:
+                    found.setdefault(key, f"media/{folder.name}/{files[filename]}")
+                    break
 
-        p = PurePosixPath(v)
-        parts = list(p.parts)
-
-        # 只处理以 media 开头的路径：media/xxx/...
-        if len(parts) >= 2 and parts[0] == "media":
-            # 只有第二段是纯数字目录时才规范化：
-            # 单文件改到 ROM stem，多文件保留共同父目录。
-            if len(parts) >= 3 and parts[1].isdigit():
-                rest = parts[2:]  # 去掉原来的第二段（数字目录）
-                new_p = PurePosixPath("media") / media_base
-                for comp in rest:
-                    new_p /= comp
-                new_assets[k] = str(new_p)
-            else:
-                # ✅ 非数字目录（例如中文名/英文名）一律保持原样
-                new_assets[k] = v
-        else:
-            new_assets[k] = v
-
-    return new_assets
+    for key, value in configured.items():
+        parts = PurePosixPath(value.replace("\\", "/")).parts
+        if len(parts) < 3 or parts[0].casefold() != "media" or ".." in parts:
+            found[key] = value
+            continue
+        folder = media_dirs.get(parts[1].casefold())
+        if folder and folder.joinpath(*parts[2:]).is_file():
+            # Keep the configured location; the directory listing supplies its actual spelling.
+            parent = folder.joinpath(*parts[2:-1])
+            filename = next((item.name for item in parent.iterdir()
+                             if item.is_file() and item.name.casefold() == parts[-1].casefold()), parts[-1])
+            found[key] = PurePosixPath("media", folder.name, *parts[2:-1], filename).as_posix()
+        elif key not in found:
+            found[key] = value
+    return found
 
 
 def _build_game_json(
@@ -90,6 +92,7 @@ def _build_game_json(
     platform: str,
     rom_root: Optional[str] = None,
     hasher: Optional[RomHasher] = None,
+    media_dirs: Dict[str, Path] | None = None,
 ) -> Dict:
     """把解析出的 game dict 转成最终 JSON schema."""
 
@@ -116,14 +119,9 @@ def _build_game_json(
         if game.get(field) is not None:
             data[field] = game[field]
 
-    if "assets" in game:
-        raw_assets = game["assets"]
-        fixed_assets = _normalize_assets_media_dir(
-            raw_assets,
-            file_name,
-            game.get("roms"),
-        )
-        data["assets"] = fixed_assets
+    assets = _resolve_game_assets(game, media_dirs)
+    if assets or media_dirs is not None:
+        data["assets"] = assets
 
     # =====================================================
     # 🔥 新增: canonical_name（短期先等于 game）
@@ -192,11 +190,17 @@ def export_platform_to_json(
     out_root: str = "jsondb",
     rom_root: str | None = None,
     rewrite_aliases: bool = True,
+    media_root: str | Path | None = None,
 ) -> str:
     """
     读取 `meta_path`，生成 jsondb/{key}.json，返回输出文件路径。
     """
-    header, games = parse_pegasus_metadata(meta_path)
+    header, games = parse_pegasus_metadata(meta_path, infer_assets=False)
+    media_dir = (Path(media_root) if media_root is not None else Path(meta_path).parent) / "media"
+    media_dirs = (
+        {entry.name.casefold(): entry for entry in sorted(media_dir.iterdir()) if entry.is_dir()}
+        if media_dir.is_dir() else None
+    )
 
 
     hasher = RomHasher(header_bytes=HEADER_BYTES) if rom_root else None
@@ -233,6 +237,7 @@ def export_platform_to_json(
                 platform_name,
                 rom_root=rom_root,
                 hasher=hasher,
+                media_dirs=media_dirs,
             )
             for g in games
         ],

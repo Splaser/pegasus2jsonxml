@@ -43,23 +43,11 @@ def _infer_rom_stem_base_from_game(game: dict) -> str | None:
     return PurePosixPath(first.strip()).stem
 
 
-def _infer_noise_title_bases_from_game(game: dict) -> set[str]:
-    """
-    兼容旧导出器误生成的 media/<中文游戏名>/ 三件套。
-    你的实际资源库不是这种结构，所以这类 assets 不写回。
-    """
-    bases = set()
-    for key in ("canonical_name", "game", "title"):
-        v = game.get(key)
-        if isinstance(v, str) and v.strip():
-            bases.add(v.strip())
-    return bases
-
 def _asset_media_dir_and_filename(value: str) -> tuple[str | None, str | None]:
     p = PurePosixPath(value.strip())
     parts = p.parts
 
-    if len(parts) < 3:
+    if len(parts) != 3:
         return None, None
 
     if parts[0] != "media":
@@ -120,10 +108,6 @@ def _should_emit_asset_line(key: str, value: str, game: dict) -> bool:
 
     # 单层 ROM：默认 media/<rom_stem>/ 三件套，不写
     if rom_stem and media_dir == rom_stem:
-        return False
-
-    # 单层 ROM：旧错误生成的 media/<中文游戏名>/ 三件套，不写
-    if media_dir in _infer_noise_title_bases_from_game(game):
         return False
 
     # 其他 media 目录都是显式 override，要写
@@ -222,58 +206,20 @@ def _collect_assets(game: dict) -> dict:
 
     return assets
 
-def _rewrite_media_path_keep_filename(v: str, media_base: str) -> str:
-    """
-    media/ANYTHING/filename -> media/<media_base>/filename
-    If not starting with media/, keep unchanged.
-    """
-    p = PurePosixPath(v)
-    parts = p.parts
-    if len(parts) >= 2 and parts[0] == "media":
-        return str(PurePosixPath("media") / media_base / parts[-1])
-    return v
-
-
 def _emit_assets_lines(f, game: dict):
     assets = _collect_assets(game)
     media_base = _infer_media_base_from_multifiles(game)
+    if not assets and "assets" not in game and media_base:
+        assets = {
+            "box_front": f"media/{media_base}/boxFront.png",
+            "logo": f"media/{media_base}/logo.png",
+            "video": f"media/{media_base}/video.mp4",
+        }
+    for key in dict.fromkeys(("box_front", "logo", "video", *assets)):
+        value = assets.get(key)
+        if value and (media_base or _should_emit_asset_line(key, value, game)):
+            f.write(f"assets.{key}: {value}\n")
 
-    # ✅ 多碟 / 多文件条目：保留老逻辑，强制写 assets
-    # 因为这类默认推断不可靠，需要 media/<firstDir>/ 三件套。
-    if media_base:
-        if not assets:
-            assets = {
-                "box_front": f"media/{media_base}/boxFront.png",
-                "logo":      f"media/{media_base}/logo.png",
-                "video":     f"media/{media_base}/video.mp4",
-            }
-        else:
-            for k in list(assets.keys()):
-                v = assets[k]
-                if isinstance(v, str) and v.strip():
-                    assets[k] = _rewrite_media_path_keep_filename(v, media_base)
-
-        for key in ["box_front", "logo", "video"]:
-            v = assets.get(key)
-            if isinstance(v, str) and v.strip():
-                f.write(f"assets.{key}: {v.strip()}\n")
-        return
-
-    # ✅ 普通单 ROM：只写真正的 assets override
-    if not assets:
-        return
-
-    for key in ["box_front", "logo", "video"]:
-        v = assets.get(key)
-        if not (isinstance(v, str) and v.strip()):
-            continue
-
-        v = v.strip()
-
-        if not _should_emit_asset_line(key, v, game):
-            continue
-
-        f.write(f"assets.{key}: {v}\n")
 
 def _emit_launch_block(f: TextIO, game: Dict[str, Any]) -> None:
     """

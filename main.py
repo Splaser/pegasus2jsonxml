@@ -50,6 +50,11 @@ def main():
         help="jsondb 输出目录 / 读取目录（默认 jsondb）",
     )
     parser.add_argument(
+        "--media-root",
+        type=Path,
+        help=r"导出 JSON 时实际存放各机种 media 的根目录，例如 F:\roms",
+    )
+    parser.add_argument(
         "--list",
         action="store_true",
         help="仅列出可用平台，不导出",
@@ -203,24 +208,22 @@ def main():
         return
 
     # 5) 默认行为：Pegasus metadata -> jsondb
-    if args.target == "all":
-        for key, (name, meta_path) in sorted(platforms.items()):
-            print(f"[INFO] 导出 {key} ({name}) 到 jsondb ...")
-            rom_root = str(Path(meta_path).parent)   # ✅ 用 metadata 所在目录
-            out_path = export_platform_to_json(key, name, meta_path, out_root=args.out_root,  rom_root=rom_root, )
-            print(f"       -> {out_path}")
-    else:
-        if args.target not in platforms:
-            print(f"[ERROR] 找不到平台 key: {args.target}")
-            print("可用平台（--list 查看详情）：")
-            for k in sorted(platforms.keys()):
-                print("  ", k)
-            return
+    if args.target != "all" and args.target not in platforms:
+        print(f"[ERROR] 找不到平台 key: {args.target}")
+        print("可用平台（--list 查看详情）：")
+        for key in sorted(platforms):
+            print("  ", key)
+        return
 
-        name, meta_path = platforms[args.target]
-        print(f"[INFO] 导出 {args.target} ({name}) 到 jsondb ...")
-        rom_root = str(Path(meta_path).parent)
-        out_path = export_platform_to_json(args.target, name, meta_path, out_root=args.out_root, rom_root=rom_root, )
+    selected = sorted(platforms) if args.target == "all" else [args.target]
+    for key in selected:
+        name, meta_path = platforms[key]
+        print(f"[INFO] 导出 {key} ({name}) 到 jsondb ...")
+        out_path = export_platform_to_json(
+            key, name, meta_path, out_root=args.out_root,
+            rom_root=str(Path(meta_path).parent),
+            media_root=args.media_root / name if args.media_root is not None else None,
+        )
         print(f"[OK] -> {out_path}")
 
 
