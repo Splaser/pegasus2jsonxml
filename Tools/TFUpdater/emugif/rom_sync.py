@@ -588,13 +588,29 @@ def same_rom(target, extension, hashes):
     return False
 
 
+def replacement_zip_name(target, extension):
+    if target.is_file() and not target.is_symlink():
+        try:
+            with zipfile.ZipFile(target) as archive:
+                entries = archive.infolist()
+                if len(entries) == 1 and not entries[0].is_dir():
+                    name = entries[0].filename
+                    member = PurePosixPath(name)
+                    if (member.suffix.lower() == f".{extension}" and not member.is_absolute()
+                            and ".." not in member.parts and not re.search(r'[:\\\x00-\x1f]', name)):
+                        return name
+        except zipfile.BadZipFile:
+            pass
+    return f"{target.stem}.{extension}"
+
+
 def save_update(source, target, asset, hashes, max_bytes):
     with tempfile.NamedTemporaryFile(dir=target.parent, suffix=".part", delete=False) as temporary:
         staged = Path(temporary.name)
         try:
             if target.suffix.lower() == ".zip":
                 with zipfile.ZipFile(temporary, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-                    name = f"{target.stem}.{asset.extension}"
+                    name = replacement_zip_name(target, asset.extension)
                     with archive.open(name, "w", force_zip64=asset.size >= zipfile.ZIP64_LIMIT) as output:
                         written = read_hashes(source, min(max_bytes, asset.size), output)
             else:

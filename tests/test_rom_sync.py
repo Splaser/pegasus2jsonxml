@@ -173,6 +173,20 @@ class UpdateJsonTest(unittest.TestCase):
         subprocess.run([*command, "--roms-root", str(override)], cwd=self.root, capture_output=True, check=True)
         self.assertTrue((other_folder / "game.zip").is_file())
 
+    def test_sfc_replacement_preserves_the_existing_member_name_for_the_same_format(self):
+        folder = self.configure("SFC", "0001.游戏.zip")
+        target = folder / "0001.游戏.zip"
+        with zipfile.ZipFile(target, "w") as archive:
+            archive.writestr("original/Game (Japan).sfc", b"old game")
+        self.args.file = self.root / "translation.sfc"
+        self.args.file.write_bytes(b"translated game")
+
+        self.assertIn("[已更新]", self.run_update())
+        with zipfile.ZipFile(target) as archive:
+            self.assertEqual(archive.namelist(), ["original/Game (Japan).sfc"])
+            self.assertEqual(archive.read("original/Game (Japan).sfc"), b"translated game")
+        self.assertIn("[已是相同内容]", self.run_update())
+
     def test_verified_ps1_selects_explicit_disc_and_keeps_other_disc(self):
         folder = self.configure("PS1", "双盘\\Disc A.chd", "双盘/Disc B.chd")
         discs = folder / "双盘"
