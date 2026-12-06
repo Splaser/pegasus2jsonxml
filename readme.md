@@ -48,6 +48,14 @@ py -3 .\tf_updater.py update-json sfc 'JSONDB 里的游戏名' 'D:\Downloads\新
 
 `update-json` 支持 SFC、PS1 和 PS2。可以用 JSONDB 的游戏 ID 代替游戏名，多盘游戏用 `--rom-path` 指定要替换的一盘。脚本先校验并完整写入临时文件，再替换原 ROM。媒体可用 `--search` 或 `--screen-id` 指定原版游戏。百度网盘的 `probe-baidu`、`download-baidu` 和原来的 `scan`、`sync`、`import`、`import-dir` 也可从 `tf_updater.py --help` 查看。
 
+PS2 版成品是 DVD ISO、卡上目标是 CHD 时，可以传入本机的 `chdman.exe`。
+
+```powershell
+py -3 .\tf_updater.py update-json ps2 'JSONDB 里的游戏名' 'D:\Downloads\新版.iso' --chdman 'E:\retro\chdman\chdman.exe' --max-mib 8192 --unverified --apply
+```
+
+移除 `--apply` 可先预览路径。已确认发布版本且清单缺校验值时可用 `--unverified`。清单有 ISO 或 CHD 的校验记录时，用 `--emugif-id` 加条目 ID 校验。转换时会保留下载的源 ISO，并检查生成的 CHD 完整性及解压后的数据 SHA-1，再执行原路径更新。卡上的 CHD 已经包含相同且通过校验的光盘内容时会跳过转换和写卡。此选项针对 DVD ISO，CD 游戏应使用匹配的光盘轨道格式。
+
 ---
 
 ## 当前定位

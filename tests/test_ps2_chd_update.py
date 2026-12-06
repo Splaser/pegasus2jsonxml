@@ -1,0 +1,81 @@
+import contextlib
+import hashlib
+import io
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import tf_updater
+from Tools.TFUpdater import chd
+
+
+class Ps2ChdUpdateTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        self.target = root / "roms" / "PS2" / "Existing.chd"
+        self.target.parent.mkdir(parents=True)
+        self.target.write_bytes(b"previous CHD")
+        self.source = root / "incoming.iso"
+        self.iso = b"\0" * (16 * 2048) + b"\x01CD001\x01" + b"\0" * (2048 - 7)
+        self.source.write_bytes(self.iso)
+        config = root / "settings.json"
+        config.write_text(json.dumps({"roms_root": "roms"}), encoding="utf-8")
+        self.db = root / "ps2.json"
+        self.db.write_text(json.dumps({"platform": "PS2", "games": [
+            {"id": "ps2_test", "game": "Game", "file": self.target.name, "roms": [self.target.name]},
+        ]}), encoding="utf-8")
+        catalog = root / "catalog.json"
+        catalog.write_text(json.dumps({"games": [{"id": "42", "consoleType": "ps2", "roms": [{
+            "extension": "iso", "size": len(self.iso), "sha1": hashlib.sha1(self.iso).hexdigest(), "crc32": "",
+        }]}]}), encoding="utf-8")
+        self.command = ["--config", str(config), "--catalog", str(catalog), "update-json", str(self.db),
+                        "ps2_test", str(self.source), "--chdman", "chdman.exe", "--emugif-id", "42"]
+
+    def run_update(self, *flags):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+            result = tf_updater.main([*self.command, *flags])
+        return result, output.getvalue()
+
+    def test_preview_is_read_only_and_apply_accepts_verified_iso_record(self):
+        expected_sha1 = hashlib.sha1(self.iso).hexdigest()
+
+        def invoke(_, command, *arguments):
+            if command == "createdvd":
+                arguments[-1].write_bytes(b"validated CHD test payload")
+            if command == "info":
+                if arguments[-1].read_bytes() == b"previous CHD":
+                    return f"Data SHA1: {'0' * 40}\nMetadata: Tag='DVD '\n"
+                return f"Data SHA1: {expected_sha1}\nMetadata: Tag='DVD '\n"
+            return ""
+
+        original_db = self.db.read_bytes()
+        with patch.object(chd, "run_chdman", side_effect=invoke) as tool:
+            result, output = self.run_update()
+            self.assertEqual(result, 0, output)
+            tool.assert_not_called()
+            self.assertEqual(self.target.read_bytes(), b"previous CHD")
+            result, output = self.run_update("--apply")
+            self.assertEqual(result, 0, output)
+            self.assertEqual([call.args[1] for call in tool.call_args_list], ["info", "createdvd", "verify", "info"])
+            tool.reset_mock()
+            result, output = self.run_update("--apply")
+            self.assertEqual(result, 0, output)
+            self.assertEqual([call.args[1] for call in tool.call_args_list], ["info", "verify"])
+        self.assertEqual(self.target.read_bytes(), b"validated CHD test payload")
+        self.assertEqual(self.db.read_bytes(), original_db)
+
+    def test_chd_with_different_disc_data_leaves_card_file_intact(self):
+        def invoke(_, command, *arguments):
+            if command == "createdvd":
+                arguments[-1].write_bytes(b"wrong CHD test payload")
+            return f"Data SHA1: {'0' * 40}\nMetadata: Tag='DVD '\n" if command == "info" else ""
+
+        with patch.object(chd, "run_chdman", side_effect=invoke):
+            result, output = self.run_update("--apply")
+        self.assertEqual(result, 1, output)
+        self.assertEqual(self.target.read_bytes(), b"previous CHD")

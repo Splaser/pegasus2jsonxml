@@ -5,6 +5,7 @@ import zipfile
 import zlib
 from collections import defaultdict
 from contextlib import nullcontext
+from copy import copy
 from http.client import HTTPException
 from pathlib import Path, PureWindowsPath
 
@@ -177,7 +178,20 @@ def replace_and_scrape(args, settings, scraper):
     platform, game, target = rom_sync.json_target(args)
     folder = rom_sync.destination_dir(args, {"consoleType": platform})
     with card_lock_if_apply(args):
-        rom_sync.update_json(args)
+        conversion = nullcontext((args.file, False))
+        if args.chdman is not None:
+            from Tools.TFUpdater.chd import prepare_dvd_update
+
+            conversion = prepare_dvd_update(args, platform, target)
+        with conversion as (replacement, verified_iso):
+            if replacement is not None:
+                prepared = copy(args)
+                prepared.file = replacement
+                # ISO-only catalog hashes have already been checked against the source disc.
+                prepared.unverified = args.unverified or verified_iso
+                rom_sync.update_json(prepared)
+        if not args.scrape:
+            return 0
         key = collection.path_key(target.relative_to(folder).as_posix())
         _, games = collection.read_collection(folder)
         card_game = next((item for item in games if key in collection.rom_keys(item)), {})
@@ -223,6 +237,7 @@ def main(argv=None):
 
     replacement = commands.choices["update-json"]
     replacement.add_argument("--scrape", action="store_true", help="换版后通过 ScreenScraper 补媒体")
+    replacement.add_argument("--chdman", type=Path, metavar="EXE", help="将 PS2 DVD ISO 转成 CHD 再换版")
     add_media_selection(replacement)
 
     args = parser.parse_args(argv)
@@ -242,7 +257,7 @@ def main(argv=None):
             args.roms_root = rom_root(args, settings)
             with card_lock_if_apply(args):
                 return scrape_rom(args, client)
-        if args.command == "update-json" and args.scrape:
+        if args.command == "update-json" and (args.scrape or args.chdman is not None):
             return replace_and_scrape(args, settings, client)
         return rom_sync.run(args)
     except WORK_ERRORS as error:
