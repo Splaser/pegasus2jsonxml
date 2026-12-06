@@ -254,7 +254,7 @@ def _emit_launch_block(f: TextIO, game: Dict[str, Any]) -> None:
 
 
 
-def _write_game(f: TextIO, game: Dict[str, Any]) -> None:
+def write_pegasus_game(f: TextIO, game: Dict[str, Any]) -> None:
     # 这里用的字段名要和 parse_pegasus_metadata 产出的 dict 对齐
     title = game.get("game") or game.get("title")
     if not title:
@@ -321,4 +321,4 @@ def dump_pegasus_metadata(path: str, header: Dict[str, Any], games: List[Dict[st
     with open(path, "w", encoding="utf-8") as f:
         _write_header(f, header or {})
         for game in games:
-            _write_game(f, game)
+            write_pegasus_game(f, game)

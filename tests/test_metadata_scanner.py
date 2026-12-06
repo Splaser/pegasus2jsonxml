@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from Tools.export_to_json import _build_game_json, export_platform_to_json
+from Tools.export_to_json import build_game_json, export_platform_to_json
 from Tools.json_to_metadata import json_to_metadata
 from Tools.metadata_scanner import parse_pegasus_metadata
 
@@ -57,7 +57,7 @@ class DefaultAssetsTests(unittest.TestCase):
             games[0]["assets"]["box_front"],
             "media/009/boxfront.png",
         )
-        exported = _build_game_json(games[0], {}, "Saturn")
+        exported = build_game_json(games[0], {}, "Saturn")
         self.assertEqual(
             exported["assets"]["box_front"],
             "media/009/boxfront.png",
@@ -108,7 +108,7 @@ class DefaultAssetsTests(unittest.TestCase):
                 "video": "media/北欧女神 HACK/video.mp4",
             },
         )
-        exported = _build_game_json(game, {}, "PS1 HACK")
+        exported = build_game_json(game, {}, "PS1 HACK")
         self.assertEqual(exported["roms"], game["roms"])
         self.assertEqual(exported["assets"], game["assets"])
 

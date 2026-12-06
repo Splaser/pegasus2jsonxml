@@ -86,7 +86,7 @@ def _resolve_game_assets(game: Dict, media_dirs: Dict[str, Path] | None) -> Dict
     return found
 
 
-def _build_game_json(
+def build_game_json(
     game: Dict,
     header: Dict,
     platform: str,
@@ -231,7 +231,7 @@ def export_platform_to_json(
         "extensions": header.get("extensions", []),
         # 可以按需暴露更多 header 字段
         "games": [
-            _build_game_json(
+            build_game_json(
                 g,
                 header,
                 platform_name,

@@ -1,0 +1,257 @@
+#!/usr/bin/env python3
+import os
+import sys
+import zipfile
+import zlib
+from collections import defaultdict
+from contextlib import nullcontext
+from http.client import HTTPException
+from pathlib import Path, PureWindowsPath
+
+from Tools.TFUpdater import collection
+from Tools.TFUpdater.emugif import rom_sync
+
+
+WORK_ERRORS = (OSError, ValueError, RuntimeError, KeyError, HTTPException, zipfile.BadZipFile, zlib.error)
+
+
+def settings_for(args):
+    path = args.config
+    if not path.is_file() and path != rom_sync.CONFIG:
+        raise ValueError(f"找不到配置文件：{path}")
+    return rom_sync.read_settings(path) if path.is_file() else {}
+
+
+def setting_path(args, settings, key, default):
+    return rom_sync.configured_directory(settings, args.config, key) if key in settings else default
+
+
+def rom_root(args, settings):
+    return args.roms_root or setting_path(args, settings, "roms_root", Path(r"F:\roms"))
+
+
+def open_scraper(args, settings):
+    try:
+        from Tools.TFUpdater.scraper.service import Scraper
+        from Tools.TFUpdater.scraper.screenscraper import CREDENTIALS
+    except ModuleNotFoundError as error:
+        if error.name not in {"requests", "urllib3"}:
+            raise
+        raise ValueError("刮削需先安装 requests：py -3 -m pip install requests") from None
+
+    config = dict(settings)
+    if "screenscraper_config" in settings:
+        credentials_path = rom_sync.configured_directory(settings, args.config, "screenscraper_config")
+        config.update(rom_sync.read_settings(credentials_path))
+    keys = {name: os.environ.get(name, config.get(name)) for name in CREDENTIALS.values()}
+    systems = settings.get("screenscraper_systems", {})
+    if not isinstance(systems, dict) or any(not rom_sync.positive_int(value) for value in systems.values()):
+        raise ValueError("screenscraper_systems 应为平台代码与正整数 ID 的映射")
+    games = settings.get("screenscraper_games", {})
+    if not isinstance(games, dict) or any(
+        not isinstance(game, dict) or ("id" in game and not rom_sync.positive_int(game["id"]))
+        or ("search" in game and not isinstance(game["search"], str)) for game in games.values()
+    ):
+        raise ValueError("screenscraper_games 应为 EmuGIF 条目 ID 与刮削 ID 或搜索名的映射")
+    return Scraper(keys, systems)
+
+
+def media_job(scraper, platform, folder, target, game, *, search=None, game_id=None):
+    directory = collection.media_location(folder, target, game)
+    print(f"[媒体{'目标' if scraper else '预览'}] {directory}")
+    if scraper:
+        from Tools.TFUpdater.scraper.service import rom_search_name
+
+        scraper.scrape(platform, directory, search=search or rom_search_name(target.name), game_id=game_id,
+                       protected=(game.get("assets") or {}).keys() if game else ())
+    return directory
+
+
+def screen_selection(settings, identifier, default_search):
+    lookup = settings.get("screenscraper_games", {}).get(identifier, {})
+    return lookup.get("search") or default_search, lookup.get("id")
+
+
+def scrape_installed(settings, scraper, folder, installs, db_path, card_games):
+    from Tools.TFUpdater.scraper.service import existing_media
+
+    db = rom_sync.read_settings(db_path)
+    db_games = {key: game for game in db["games"] for key in collection.rom_keys(game)}
+    changed = failed = False
+    for entry, target in installs:
+        key = collection.path_key(target.relative_to(folder).as_posix())
+        game = card_games.get(key)
+        title = (game or {}).get("x_scrapername") or entry.get("orgTitle") or entry["title"]
+        search, game_id = screen_selection(settings, entry["id"], title)
+        directory = None
+        try:
+            directory = collection.media_location(folder, target, game)
+            media_job(scraper, entry["consoleType"], folder, target, game, search=search, game_id=game_id)
+        except WORK_ERRORS as error:
+            failed = True
+            print(f"[刮削待重试] {target.name} → {error}", file=sys.stderr)
+        if directory is not None and key in db_games:
+            assets = dict(db_games[key].get("assets") or {})
+            for asset, file in existing_media(directory).items():
+                assets.setdefault(asset, file.relative_to(folder).as_posix())
+            if assets and assets != db_games[key].get("assets"):
+                db_games[key]["assets"] = assets
+                changed = True
+    if changed:
+        rom_sync.save_catalog(db_path, db)
+    return failed
+
+
+def update_card(args, settings, scraper):
+    if args.refresh:
+        rom_sync.scan(args)
+    games = [game for game in rom_sync.load_catalog(args.catalog)
+             if (not args.id or game["id"] in args.id)
+             and (not args.platform or game["consoleType"] in args.platform)]
+    if args.file is not None and (len(games) != 1 or len(args.id or []) != 1):
+        raise ValueError("--from-file 需要指定一个能在清单中找到的 --id")
+    if not games:
+        print("清单中没有符合筛选条件的游戏")
+        return int(bool(args.id))
+
+    args.roms_root = rom_root(args, settings)
+    if args.apply and not args.roms_root.is_dir():
+        raise ValueError(f"找不到 ROM 根目录：{args.roms_root}")
+    jsondb = setting_path(args, settings, "jsondb_dir", rom_sync.PROJECT_ROOT / "jsondb")
+    backup = setting_path(args, settings, "backup_dir", rom_sync.PROJECT_ROOT / "TF_Metadata_Backup")
+    installed = defaultdict(dict)
+
+    def remember(entry, folder, target):
+        installed[folder].setdefault(target, entry)
+
+    with card_lock_if_apply(args):
+        if args.file is not None:
+            rom_sync.import_rom(args, games[0], on_installed=remember)
+            result = 0
+        elif args.directory is not None:
+            result = rom_sync.import_directory(args, games, on_installed=remember)
+        else:
+            result = rom_sync.sync(args, games, on_installed=remember)
+        if installed:
+            jsondb.mkdir(parents=True, exist_ok=True)
+            with collection.update_lock(jsondb, ".tf-updater-jsondb.lock"):
+                for folder, matches in installed.items():
+                    installs = [(entry, target) for target, entry in matches.items()]
+                    try:
+                        db_path, card_games = collection.register_roms(folder, installs, jsondb, backup)
+                        if scraper and scrape_installed(settings, scraper, folder, installs, db_path, card_games):
+                            result = 1
+                    except WORK_ERRORS as error:
+                        print(f"[更新待重试] {folder} → {error}", file=sys.stderr)
+                        result = 1
+    return result
+
+
+def card_lock_if_apply(args):
+    if not args.apply:
+        return nullcontext()
+    if not args.roms_root.is_dir():
+        raise ValueError(f"找不到 ROM 根目录：{args.roms_root}")
+    return collection.update_lock(args.roms_root)
+
+
+def scrape_rom(args, scraper):
+    platform = args.platform
+    folder = rom_sync.destination_dir(args, {"consoleType": platform})
+    relative = PureWindowsPath(args.rom_path)
+    if relative.anchor or not relative.parts or ".." in relative.parts:
+        raise ValueError("ROM 路径应相对于机种目录")
+    target = folder.joinpath(*relative.parts)
+    if not target.is_file() or not target.resolve().is_relative_to(folder.resolve()):
+        raise ValueError(f"找不到机种目录中的 ROM：{target}")
+    key = collection.path_key(target.relative_to(folder).as_posix())
+    _, games = collection.read_collection(folder)
+    game = next((game for game in games if key in collection.rom_keys(game)), {})
+    media_job(scraper, platform, folder, target, game, search=args.search or game.get("x_scrapername"),
+              game_id=args.screen_id)
+    return 0
+
+
+def replace_and_scrape(args, settings, scraper):
+    rom_sync.configure_paths(args)
+    platform, game, target = rom_sync.json_target(args)
+    folder = rom_sync.destination_dir(args, {"consoleType": platform})
+    with card_lock_if_apply(args):
+        rom_sync.update_json(args)
+        key = collection.path_key(target.relative_to(folder).as_posix())
+        _, games = collection.read_collection(folder)
+        card_game = next((item for item in games if key in collection.rom_keys(item)), {})
+        media_game = {**game, "assets": card_game.get("assets")}
+        search, game_id = args.search, args.screen_id
+        if scraper and not (search or game_id):
+            entries = rom_sync.load_catalog(args.catalog) if args.emugif_id else ()
+            entry = next((item for item in entries if item["id"] == args.emugif_id), {})
+            title = card_game.get("x_scrapername") or game.get("x_scrapername") or entry.get("orgTitle")
+            search, game_id = screen_selection(settings, args.emugif_id, title)
+        media_job(scraper, platform, folder, target, media_game, search=search, game_id=game_id)
+    return 0
+
+
+def add_media_selection(command):
+    selection = command.add_mutually_exclusive_group()
+    selection.add_argument("--search", help="ScreenScraper 对应的准确游戏名")
+    selection.add_argument("--screen-id", type=rom_sync.above_zero, help="ScreenScraper 游戏 ID")
+
+
+def main(argv=None):
+    parser, commands = rom_sync.build_parser()
+    updater = commands.add_parser("update", help="下载或导入 ROM，登记 Pegasus 和 JSONDB，并可补齐媒体")
+    updater.add_argument("--apply", action="store_true", help="执行更新，默认预览")
+    updater.add_argument("--refresh", action="store_true", help="先刷新本地 EmuGIF 清单")
+    updater.add_argument("--pages", type=rom_sync.above_zero, default=3, help="清单刷新页数")
+    source = updater.add_mutually_exclusive_group()
+    source.add_argument("--from-dir", dest="directory", type=Path, help="从本地下载目录识别 ROM 或 ZIP")
+    source.add_argument("--from-file", dest="file", type=Path, help="按单个 --id 导入指定 ROM 或 ZIP")
+    updater.add_argument("--unverified", action="store_true", help="手动确认 --from-file 指定的裸 ROM")
+    updater.add_argument("--platform", action="append", choices=rom_sync.PLATFORMS, help="机种代码，可重复")
+    updater.add_argument("--id", action="append", help="EmuGIF 条目 ID，可重复")
+    updater.add_argument("--scrape", action="store_true", help="通过 ScreenScraper 补齐媒体")
+    rom_sync.add_rom_options(updater)
+
+    scraper = commands.add_parser("scrape", help="为卡上指定 ROM 补媒体")
+    scraper.add_argument("platform", choices=rom_sync.PLATFORMS, help="EmuGIF 机种代码")
+    scraper.add_argument("rom_path", help="ROM 在机种目录中的相对路径")
+    scraper.add_argument("--apply", action="store_true", help="实际下载媒体，默认预览")
+    scraper.add_argument("--roms-root", type=Path, help="覆盖配置文件中的 TF 卡 ROM 根目录")
+    scraper.add_argument("--folder", type=rom_sync.platform_folder, action="append", default=[], help="机种目录映射")
+    add_media_selection(scraper)
+
+    replacement = commands.choices["update-json"]
+    replacement.add_argument("--scrape", action="store_true", help="换版后通过 ScreenScraper 补媒体")
+    add_media_selection(replacement)
+
+    args = parser.parse_args(argv)
+    if args.command == "update" and args.unverified and args.file is None:
+        parser.error("--unverified 只能与 --from-file 一起使用")
+    if args.command == "update-json" and (args.search or args.screen_id) and not args.scrape:
+        parser.error("--search 和 --screen-id 需搭配 --scrape 使用")
+    client = None
+    try:
+        settings = settings_for(args)
+        if args.command == "scrape" or getattr(args, "scrape", False):
+            if args.apply:
+                client = open_scraper(args, settings)
+        if args.command == "update":
+            return update_card(args, settings, client)
+        if args.command == "scrape":
+            args.roms_root = rom_root(args, settings)
+            with card_lock_if_apply(args):
+                return scrape_rom(args, client)
+        if args.command == "update-json" and args.scrape:
+            return replace_and_scrape(args, settings, client)
+        return rom_sync.run(args)
+    except WORK_ERRORS as error:
+        print(f"错误：{error}", file=sys.stderr)
+        return 1
+    finally:
+        if client is not None:
+            client.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

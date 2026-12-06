@@ -9,6 +9,8 @@ Export_Daijisho/
 
 
 *.json
+!tf_updater.example.json
+**/.tf-updater*.lock
 *.jsonl
 *.xml
 *.txt

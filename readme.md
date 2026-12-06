@@ -6,6 +6,50 @@ Pegasus2JSONXML 是一个面向复古掌机 / Android 前端的 **ROM 元数据�
 
 ---
 
+## TF 卡游戏更新器
+
+`tf_updater.py` 把 [emugif-rom-sync](https://github.com/Splaser/emugif-rom-sync) 的 ROM 更新和 [scraper-lite](https://github.com/Splaser/scraper-lite) 的 ScreenScraper 媒体下载接到现有的 Pegasus 和 JSONDB。需要 Python 3.10 或更新版本。ROM 和列表操作使用标准库，刮削另需 `py -3 -m pip install requests`。
+
+### 配置
+
+将 `tf_updater.example.json` 复制为 `tf_updater.json`，把 `roms_root` 改为卡上 `roms` 的路径。相对路径以配置文件的位置为准，盘符变动也可在子命令后加 `--roms-root 'G:\roms'`。卡上的机种目录需已存在。默认映射包括 `nes → FC`、`snes → SFC`、`ps → PS1`，可用 `--folder ps=psx` 覆盖。
+
+刮削可在本地配置里加 `"screenscraper_config": "../scraper-lite/config.json"`，用原有的四项 ScreenScraper 凭据。也可在本地配置或环境变量设置 `SS_USER`、`SS_PASSWORD`、`SS_DEV_ID`、`SS_DEV_PASSWORD`。本地配置和清单由 Git 忽略。
+
+### 新增 ROM 和补媒体
+
+```powershell
+# 刷新清单并预览。--platform / --id 均可重复
+py -3 .\tf_updater.py update --refresh --pages 3 --platform gba
+
+# 下载清单中的 HTTPS 直链并写卡，顺手补齐媒体
+py -3 .\tf_updater.py update --platform gba --apply --scrape
+
+# 网盘等手动下载的 ROM 或 ZIP，按清单里的大小和校验值识别
+py -3 .\tf_updater.py update --from-dir 'D:\Downloads\EmuGIF' --apply --scrape
+
+# 指定单个条目和文件。缺少校验值时，确认过的裸 ROM 可以加 --unverified
+py -3 .\tf_updater.py update --id 19016 --from-file 'D:\Downloads\game.sfc' --apply --scrape
+
+# 给卡上已有 ROM 补媒体，搜索时用准确名称，也可以用 --screen-id
+py -3 .\tf_updater.py scrape gba 'Tetris Worlds (USA).zip' --search 'Tetris Worlds' --apply
+```
+
+`update` 默认预览，加 `--apply` 后才写卡。`--refresh` 会保存本地清单。自动直链及批量导入只接受可匹配大小和 SHA-1 或 CRC32 的单文件 ROM，网盘和论坛链接会在预览中列出。新 ROM 以 EmuGIF 条目 ID 和内容指纹区分版本。更新器会备份并追加卡上的 Pegasus 条目，同时更新本地 JSONDB。卡上缺少 Pegasus 清单时会尝试沿用 JSONDB 的平台启动配置。以后若要从 `Resource` 重建 JSONDB，先把卡上更新后的清单同步回 `Resource`，避免丢掉本次新增条目。
+
+`--scrape` 会把封面、Logo、截图和视频补到 `media/<ROM 文件名去掉扩展名>/`，保留已有媒体。优先使用 EmuGIF 提供的原名或清单里已有的刮削名，按名称查找时要求同机种且只有一个同名结果。匹配不到时，可在 `tf_updater.json` 的 `screenscraper_games` 里按 EmuGIF ID 指定，例如 `"19016": {"search": "ScreenScraper 上的原名"}`，或填写 `{"id": 1234}` 使用 ScreenScraper 游戏 ID。修改后重跑同一条命令即可给已导入的 ROM 补媒体。此目录和文件命名由 Pegasus 自动识别。 [Pegasus 媒体目录说明](https://pegasus-frontend.org/docs/user-guide/meta-assets/)
+
+### 替换卡上已有游戏的 ROM
+
+```powershell
+py -3 .\tf_updater.py update-json sfc 'JSONDB 里的游戏名' 'D:\Downloads\新版.sfc' --emugif-id 19016
+py -3 .\tf_updater.py update-json sfc 'JSONDB 里的游戏名' 'D:\Downloads\新版.sfc' --emugif-id 19016 --apply --scrape
+```
+
+`update-json` 支持 SFC、PS1 和 PS2。可以用 JSONDB 的游戏 ID 代替游戏名，多盘游戏用 `--rom-path` 指定要替换的一盘。脚本先校验并完整写入临时文件，再替换原 ROM。媒体可用 `--search` 或 `--screen-id` 指定原版游戏。百度网盘的 `probe-baidu`、`download-baidu` 和原来的 `scan`、`sync`、`import`、`import-dir` 也可从 `tf_updater.py --help` 查看。
+
+---
+
 ## 当前定位
 
 ```text
