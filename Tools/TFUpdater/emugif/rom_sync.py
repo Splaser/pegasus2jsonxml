@@ -49,7 +49,7 @@ PLATFORMS = {
     "psp": ("PSP", "iso cso chd"), "gg": ("GG", "gg"),
     "sms": ("SMS", "sms"), "xbox": ("Xbox", "iso"),
 }
-JSON_PLATFORMS = {"SFC": "snes", "PS1": "ps", "PS2": "ps2"}
+JSON_PLATFORMS = {"SFC": "snes", "PS1": "ps", "PS": "ps", "PSX": "ps", "PS2": "ps2", "GBA": "gba"}
 JSONDB_LOCK = ".tf-updater-jsondb.lock"
 
 
@@ -170,6 +170,15 @@ def expected_rom(game):
     return None
 
 
+def directory_roms(game):
+    if game["consoleType"] in {"ps", "ps2"} and len(game["roms"]) > 1:
+        extensions = allowed_extensions(game)
+        if all(rom["extension"] in extensions and rom["size"] and (rom["sha1"] or rom["crc32"])
+               for rom in game["roms"]):
+            return game["roms"]
+    return [rom] if (rom := expected_rom(game)) else []
+
+
 def direct_links(game, rom):
     for link in game["links"]:
         parsed = urlsplit(link)
@@ -246,12 +255,14 @@ def installed_paths(folder, recursive):
         yield from (directory / name for name in files)
 
 
-def matches_installed(folder, rom, *, recursive=False):
+def matches_installed(folder, rom, *, recursive=False, allow_zip=True):
     for path in installed_paths(folder, recursive):
         suffix = path.suffix.lower()
         if suffix not in {".zip", "." + rom["extension"]} or path.is_symlink() or not path.is_file():
             continue
         if suffix == ".zip":
+            if not allow_zip:
+                continue
             try:
                 with zipfile.ZipFile(path) as archive:
                     for member in zip_members(archive, rom):
@@ -381,7 +392,7 @@ def sync(args, games, *, on_installed=None):
             if existing:
                 print(f"[已存在] {describe(game)} → {existing}")
                 if on_installed is not None:
-                    on_installed(game, folder, existing)
+                    on_installed(game, folder, (existing,))
                 continue
             if not links:
                 print(f"[需手动处理] {describe(game)}")
@@ -396,7 +407,7 @@ def sync(args, games, *, on_installed=None):
                         target, created = install(path, folder, game, rom, args.max_mib * BUFFER_SIZE)
                         print(f"[{'已写入' if created else '已存在'}] {describe(game)} → {target}")
                         if on_installed is not None:
-                            on_installed(game, folder, target)
+                            on_installed(game, folder, (target,))
                         break
                     except (OSError, ValueError, RuntimeError, HTTPException, zipfile.BadZipFile, zlib.error) as error:
                         print(f"[链接失败] {link} → {error}", file=sys.stderr)
@@ -433,12 +444,12 @@ def import_rom(args, game, *, on_installed=None):
     if rom and (existing := matches_installed(folder, rom, recursive=on_installed is not None)):
         print(f"[已存在] {existing}")
         if on_installed is not None:
-            on_installed(game, folder, existing)
+            on_installed(game, folder, (existing,))
         return
     target, created = install(args.file, folder, game, rom, args.max_mib * BUFFER_SIZE)
     print(f"[{'已写入' if created else '已存在'}] {target}")
     if on_installed is not None:
-        on_installed(game, folder, target)
+        on_installed(game, folder, (target,))
 
 
 @dataclass(frozen=True)
@@ -447,6 +458,7 @@ class LocalRom:
     extension: str
     size: int
     open_source: Callable[[], BinaryIO]
+    archived: bool = False
 
 
 @contextmanager
@@ -456,7 +468,7 @@ def local_roms(path, extensions):
         with zipfile.ZipFile(path) as archive:
             yield [
                 LocalRom(f"{path.name} / {member.filename}", suffix, member.file_size,
-                         lambda member=member: archive.open(member))
+                         lambda member=member: archive.open(member), archived=True)
                 for member in archive.infolist()
                 if not member.is_dir()
                 and (suffix := PurePosixPath(member.filename).suffix.lower().lstrip(".")) in extensions
@@ -467,7 +479,7 @@ def local_roms(path, extensions):
         yield []
 
 
-def import_local_rom(args, asset, candidates, *, on_installed=None):
+def import_local_rom(args, asset, candidates, *, recursive=False):
     if not candidates:
         print(f"[需手动处理] {asset.label} → 清单中没有扩展名及大小匹配的记录")
         return
@@ -490,16 +502,13 @@ def import_local_rom(args, asset, candidates, *, on_installed=None):
         print(f"[可导入] {asset.label} → {describe(game)}")
         return
     folder = destination_dir(args, game)
-    if existing := matches_installed(folder, rom, recursive=on_installed is not None):
+    if existing := matches_installed(folder, rom, recursive=recursive, allow_zip=len(game["roms"]) == 1):
         print(f"[已存在] {asset.label} → {existing}")
-        if on_installed is not None:
-            on_installed(game, folder, existing)
-        return
+        return game, folder, existing
     with asset.open_source() as source:
         target, created = publish(source, folder, game, rom["extension"], max_bytes, rom)
     print(f"[{'已写入' if created else '已存在'}] {asset.label} → {target}")
-    if on_installed is not None:
-        on_installed(game, folder, target)
+    return game, folder, target
 
 
 def import_directory(args, games, *, on_installed=None):
@@ -509,10 +518,11 @@ def import_directory(args, games, *, on_installed=None):
         raise ValueError(f"找不到 ROM 根目录：{args.roms_root}")
     index = defaultdict(list)
     for game in games:
-        if rom := expected_rom(game):
+        for rom in directory_roms(game):
             index[(rom["extension"], rom["size"])].append((game, rom))
     extensions = {extension for platform in PLATFORMS.values() for extension in platform[1].split()}
     checked = failures = 0
+    multidisc = {}
     file_errors = (OSError, ValueError, RuntimeError, zipfile.BadZipFile, zlib.error)
     for path in sorted(args.directory.iterdir()):
         if path.is_symlink() or not path.is_file():
@@ -522,13 +532,30 @@ def import_directory(args, games, *, on_installed=None):
                 for asset in assets:
                     checked += 1
                     try:
-                        import_local_rom(args, asset, index.get((asset.extension, asset.size), ()),
-                                         on_installed=on_installed)
+                        result = import_local_rom(args, asset, index.get((asset.extension, asset.size), ()),
+                                                  recursive=on_installed is not None)
+                        if result:
+                            game, folder, target = result
+                            if len(game["roms"]) > 1:
+                                multidisc[(game["consoleType"], game["id"])] = (game, folder)
+                            elif on_installed is not None:
+                                on_installed(game, folder, (target,))
                     except file_errors as error:
                         print(f"[失败] {asset.label} → {error}", file=sys.stderr)
                         failures += 1
         except file_errors as error:
             print(f"[失败] {path.name} → {error}", file=sys.stderr)
+            failures += 1
+    for game, folder in multidisc.values():
+        try:
+            targets = tuple(matches_installed(folder, rom, recursive=on_installed is not None, allow_zip=False)
+                            for rom in game["roms"])
+            if None in targets or len(set(targets)) != len(targets):
+                raise ValueError("光盘未收齐或无法区分，补齐各盘后重试")
+            if on_installed is not None:
+                on_installed(game, folder, targets)
+        except file_errors as error:
+            print(f"[失败] {describe(game)} → {error}", file=sys.stderr)
             failures += 1
     print(f"已检查 {checked} 个 ROM，{failures} 个读取或写入错误。")
     return int(bool(failures))
@@ -537,9 +564,14 @@ def import_directory(args, games, *, on_installed=None):
 def json_target(args, data=None):
     if data is None:
         data = read_settings(args.json_file)
-    platform = JSON_PLATFORMS.get(str(data.get("platform", "")).upper())
+    name = str(data.get("platform", "")).upper()
+    platform = JSON_PLATFORMS.get(name)
     if not platform:
-        raise ValueError("update-json 支持 jsondb 的 SFC、PS1 和 PS2")
+        mapped = [key for key, folder in args.folder if key in JSON_PLATFORMS.values() and folder.upper() == name]
+        if len(mapped) == 1:
+            platform = mapped[0]
+    if not platform:
+        raise ValueError("update-json 支持 jsondb 的 SFC、PS1、PS2 和 GBA")
     selector = args.game.strip().casefold()
     matches = [
         game for game in data["games"]
@@ -667,7 +699,7 @@ def update_json(args):
     suffix = target.suffix.lower().lstrip(".")
     if suffix != "zip":
         extensions.intersection_update({suffix})
-    if not extensions or (suffix == "zip" and platform != "snes"):
+    if not extensions or (suffix == "zip" and platform not in {"snes", "gba"}):
         raise ValueError(f"此机种不支持该 JSON 目标格式：{target.name}")
     specs = update_specs(args, platform)
     max_bytes = args.max_mib * BUFFER_SIZE
@@ -723,21 +755,27 @@ def apply_rom_update(args, target, *, replacement=None):
                 save_update(source, target, asset, hashes, maximum)
 
         folder = destination_dir(args, {"consoleType": platform})
-        relative = target.relative_to(folder).as_posix()
-        size, digest, header = RomHasher().hash_rom(target)
-        update = {"exists": True, "size": size, "sha256_full": digest,
-                  "md5_header": header, "header_bytes": HEADER_BYTES}
-        records = game.get("rom_hashes") or []
-        for record in records:
-            if (record.get("rom_rel") or "").replace("\\", "/") == relative:
-                if all(record.get(key) == value for key, value in update.items()):
-                    return
-                record.update(update)
-                break
-        else:
-            records.append({"rom_rel": relative, **update})
-        game["rom_hashes"] = records
-        save_catalog(db_path, data)
+        if refresh_rom_hash(game, folder, target):
+            save_catalog(db_path, data)
+
+
+def refresh_rom_hash(game, folder, target):
+    relative = target.relative_to(folder).as_posix()
+    size, digest, header = RomHasher().hash_rom(target)
+    update = {"exists": True, "size": size, "sha256_full": digest,
+              "md5_header": header, "header_bytes": HEADER_BYTES}
+    records = game.get("rom_hashes") or []
+    for record in records:
+        path = (record.get("rom_rel") or "").replace("\\", "/").removeprefix("./")
+        if os.path.normcase(path) == os.path.normcase(relative):
+            if all(record.get(key) == value for key, value in update.items()):
+                return False
+            record.update(update)
+            break
+    else:
+        records.append({"rom_rel": relative, **update})
+    game["rom_hashes"] = records
+    return True
 
 
 def platform_folder(value):

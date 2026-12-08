@@ -35,7 +35,7 @@ py -3 .\tf_updater.py update --id 19016 --from-file 'D:\Downloads\game.sfc' --ap
 py -3 .\tf_updater.py scrape gba 'Tetris Worlds (USA).zip' --search 'Tetris Worlds' --apply
 ```
 
-`update` 默认预览，加 `--apply` 后才写卡。`--refresh` 会保存本地清单。自动直链及批量导入只接受可匹配大小和 SHA-1 或 CRC32 的单文件 ROM，网盘和论坛链接会在预览中列出。新 ROM 以 EmuGIF 条目 ID 和内容指纹区分版本。更新器会备份并追加卡上的 Pegasus 条目，同时更新本地 JSONDB。卡上缺少 Pegasus 清单时会尝试沿用 JSONDB 的平台启动配置。以后若要从 `Resource` 重建 JSONDB，先把卡上更新后的清单同步回 `Resource`，避免丢掉本次新增条目。
+`update` 默认预览，加 `--apply` 后才写卡。`--refresh` 会保存本地清单。自动直链下载按单文件的大小和 SHA-1 或 CRC32 校验，网盘和论坛链接会在预览中列出。PS1 和 PS2 的多盘发布可用 `--from-dir` 导入清单中有校验值的各盘，收齐后按清单顺序登记为一个游戏。新 ROM 以 EmuGIF 条目 ID 和内容指纹区分版本。更新器会备份并追加卡上的 Pegasus 条目，同时更新本地 JSONDB。卡上缺少 Pegasus 清单时会尝试沿用 JSONDB 的平台启动配置。以后若要从 `Resource` 重建 JSONDB，先把卡上更新后的清单同步回 `Resource`，避免丢掉本次新增条目。
 
 `--scrape` 会把封面、Logo、截图和视频补到 `media/<ROM 文件名去掉扩展名>/`，保留已有媒体。优先使用 EmuGIF 提供的原名或清单里已有的刮削名，按名称查找时要求同机种且只有一个同名结果。匹配不到时，可在 `tf_updater.json` 的 `screenscraper_games` 里按 EmuGIF ID 指定，例如 `"19016": {"search": "ScreenScraper 上的原名"}`，或填写 `{"id": 1234}` 使用 ScreenScraper 游戏 ID。修改后重跑同一条命令即可给已导入的 ROM 补媒体。此目录和文件命名由 Pegasus 自动识别。 [Pegasus 媒体目录说明](https://pegasus-frontend.org/docs/user-guide/meta-assets/)
 
@@ -46,14 +46,14 @@ py -3 .\tf_updater.py update-json sfc 'JSONDB 里的游戏名' 'D:\Downloads\新
 py -3 .\tf_updater.py update-json sfc 'JSONDB 里的游戏名' 'D:\Downloads\新版.sfc' --emugif-id 19016 --apply --scrape
 ```
 
-`update-json` 支持 SFC、PS1 和 PS2。可以用 JSONDB 的游戏 ID 代替游戏名，多盘游戏用 `--rom-path` 指定要替换的一盘。脚本先校验并完整写入临时文件，再替换原 ROM。媒体可用 `--search` 或 `--screen-id` 指定原版游戏。百度网盘的 `probe-baidu`、`download-baidu` 和原来的 `scan`、`sync`、`import`、`import-dir` 也可从 `tf_updater.py --help` 查看。
+`update-json` 支持 SFC、PS1、PS2 和 GBA。可以用 JSONDB 的游戏 ID 代替游戏名，多盘游戏用 `--rom-path` 指定要替换的一盘。脚本先校验并完整写入临时文件，再替换原 ROM，不保留 ROM 备份。SFC 和 GBA 的 ZIP 目标维持原扩展名。媒体可用 `--search` 或 `--screen-id` 指定原版游戏，刮削会把已找到的媒体路径写回本地 JSONDB。百度网盘的 `probe-baidu`、`download-baidu` 和原来的 `scan`、`sync`、`import`、`import-dir` 也可从 `tf_updater.py --help` 查看。
 
 更新器会跳过名为 `hack` 或以 ` hack` 结尾的目录（忽略大小写）。多盘游戏的媒体放在 JSONDB 和 Pegasus 共用的游戏媒体目录。换版后会刷新所选 ROM 在本地 JSONDB 的大小和哈希。
 
-PS2 版成品是 DVD ISO、卡上目标是 CHD 时，请使用支持 `createdvd` 的 chdman。可以用 `chdman help createdvd` 检查是否列出该命令的选项。0.289 已验证，0.251 缺少此命令。
+PS2 下载的是 DVD ISO 或含 DVD ISO 的 ZIP、卡上目标是 CHD 时，请使用支持 `createdvd` 的 chdman。可以用 `chdman help createdvd` 检查是否列出该命令的选项。0.289 已验证，0.251 缺少此命令。ZIP 内有多个 ISO 时，可以用 `--emugif-id` 按校验值选中对应光盘，仍有多个候选时需单独提供所选 ISO。
 
 ```powershell
-py -3 .\tf_updater.py update-json ps2 'JSONDB 里的游戏名' 'D:\Downloads\新版.iso' --chdman 'D:\Tools\MAME\chdman.exe' --max-mib 8192 --unverified --apply
+py -3 .\tf_updater.py update-json ps2 'JSONDB 里的游戏名' 'D:\Downloads\新版.zip' --chdman 'D:\Tools\MAME\chdman.exe' --max-mib 8192 --unverified --apply
 ```
 
 移除 `--apply` 可先预览路径。已确认发布版本且清单缺校验值时可用 `--unverified`。清单有 ISO 或 CHD 的校验记录时，用 `--emugif-id` 加条目 ID 校验。转换时会保留下载的源 ISO，并检查生成的 CHD 完整性及解压后的数据 SHA-1，再执行原路径更新。卡上的 CHD 已经包含相同且通过校验的光盘内容时会跳过转换和写卡。此选项针对 DVD ISO，CD 游戏应使用匹配的光盘轨道格式。

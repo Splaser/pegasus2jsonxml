@@ -57,14 +57,29 @@ def open_scraper(args, settings):
     return Scraper(keys, systems)
 
 
-def media_job(scraper, platform, folder, target, game, *, search=None, game_id=None):
+def media_job(scraper, platform, folder, target, game, *, search=None, game_id=None, row=None):
     directory = collection.media_location(folder, target, game)
     print(f"[媒体{'目标' if scraper else '预览'}] {directory}")
     if scraper:
-        from Tools.TFUpdater.scraper.service import rom_search_name
+        from Tools.TFUpdater.scraper.service import existing_media, rom_search_name
 
-        scraper.scrape(platform, directory, search=search or rom_search_name(target.name), game_id=game_id,
-                       protected=(game.get("assets") or {}).keys() if game else ())
+        stored = (row or {}).get("assets") or {}
+        present = {}
+        for configured in (stored, (game or {}).get("assets") or {}):
+            for key, value in configured.items():
+                relative = PureWindowsPath(value)
+                if not relative.anchor and ".." not in relative.parts:
+                    path = folder.joinpath(*relative.parts)
+                    if path.resolve().is_relative_to(folder) and path.is_file() and path.stat().st_size:
+                        present[key] = value
+        try:
+            scraper.scrape(platform, directory, search=search or rom_search_name(target.name), game_id=game_id,
+                           protected=present)
+        finally:
+            if row is not None:
+                found = {key: path.relative_to(folder).as_posix() for key, path in existing_media(directory).items()}
+                if found or present:
+                    row["assets"] = {**stored, **found, **present}
     return directory
 
 
@@ -74,30 +89,23 @@ def screen_selection(settings, identifier, default_search):
 
 
 def scrape_installed(settings, scraper, folder, installs, db_path, card_games):
-    from Tools.TFUpdater.scraper.service import existing_media
-
     db = rom_sync.read_settings(db_path)
     db_games = {key: game for game in db["games"] for key in collection.rom_keys(game)}
     changed = failed = False
-    for entry, target in installs:
+    for entry, targets in installs:
+        target = targets[0]
         key = collection.path_key(target.relative_to(folder).as_posix())
         game = card_games.get(key)
         title = (game or {}).get("x_scrapername") or entry.get("orgTitle") or entry["title"]
         search, game_id = screen_selection(settings, entry["id"], title)
-        directory = None
+        row = db_games.get(key)
+        before = (row or {}).get("assets")
         try:
-            directory = collection.media_location(folder, target, game)
-            media_job(scraper, entry["consoleType"], folder, target, game, search=search, game_id=game_id)
+            media_job(scraper, entry["consoleType"], folder, target, game, search=search, game_id=game_id, row=row)
         except WORK_ERRORS as error:
             failed = True
             print(f"[刮削待重试] {target.name} → {error}", file=sys.stderr)
-        if directory is not None and key in db_games:
-            assets = dict(db_games[key].get("assets") or {})
-            for asset, file in existing_media(directory).items():
-                assets.setdefault(asset, file.relative_to(folder).as_posix())
-            if assets and assets != db_games[key].get("assets"):
-                db_games[key]["assets"] = assets
-                changed = True
+        changed |= before != (row or {}).get("assets")
     if changed:
         rom_sync.save_catalog(db_path, db)
     return failed
@@ -122,8 +130,8 @@ def update_card(args, settings, scraper):
     backup = setting_path(args, settings, "backup_dir", rom_sync.PROJECT_ROOT / "TF_Metadata_Backup")
     installed = defaultdict(dict)
 
-    def remember(entry, folder, target):
-        installed[folder].setdefault(target, entry)
+    def remember(entry, folder, targets):
+        installed[folder].setdefault(targets, entry)
 
     with card_lock_if_apply(args):
         if args.file is not None:
@@ -137,7 +145,7 @@ def update_card(args, settings, scraper):
             jsondb.mkdir(parents=True, exist_ok=True)
             with rom_sync.update_lock(jsondb, rom_sync.JSONDB_LOCK):
                 for folder, matches in installed.items():
-                    installs = [(entry, target) for target, entry in matches.items()]
+                    installs = [(entry, targets) for targets, entry in matches.items()]
                     try:
                         db_path, card_games = collection.register_roms(folder, installs, jsondb, backup)
                         if scraper and scrape_installed(settings, scraper, folder, installs, db_path, card_games):
@@ -156,7 +164,26 @@ def card_lock_if_apply(args):
     return rom_sync.update_lock(args.roms_root)
 
 
-def scrape_rom(args, scraper):
+def scrape_to_jsondb(scraper, platform, folder, target, game, db_path, *, search=None, game_id=None):
+    if scraper is None or not db_path.is_file():
+        media_job(scraper, platform, folder, target, game, search=search, game_id=game_id)
+        return
+    db_path = db_path.resolve()
+    with rom_sync.update_lock(db_path.parent, rom_sync.JSONDB_LOCK):
+        db = rom_sync.read_settings(db_path)
+        key = collection.path_key(target.relative_to(folder).as_posix())
+        row = next((item for item in db["games"] if key in collection.rom_keys(item)), None)
+        before = (row or {}).get("assets")
+        try:
+            lookup = game or row or {}
+            media_job(scraper, platform, folder, target, lookup, row=row,
+                      search=search or lookup.get("x_scrapername"), game_id=game_id)
+        finally:
+            if before != (row or {}).get("assets"):
+                rom_sync.save_catalog(db_path, db)
+
+
+def scrape_rom(args, settings, scraper):
     platform = args.platform
     folder = rom_sync.destination_dir(args, {"consoleType": platform})
     relative = PureWindowsPath(args.rom_path)
@@ -170,8 +197,10 @@ def scrape_rom(args, scraper):
     key = collection.path_key(target.relative_to(folder).as_posix())
     _, games = collection.read_collection(folder)
     game = next((game for game in games if key in collection.rom_keys(game)), {})
-    media_job(scraper, platform, folder, target, game, search=args.search or game.get("x_scrapername"),
-              game_id=args.screen_id)
+    jsondb = setting_path(args, settings, "jsondb_dir", rom_sync.PROJECT_ROOT / "jsondb")
+    db_path = collection.collection_db(jsondb, folder, platform)
+    scrape_to_jsondb(scraper, platform, folder, target, game, db_path,
+                     search=args.search or game.get("x_scrapername"), game_id=args.screen_id)
     return 0
 
 
@@ -206,7 +235,8 @@ def replace_and_scrape(args, settings, scraper):
             entry = next((item for item in entries if item["id"] == args.emugif_id), {})
             title = card_game.get("x_scrapername") or game.get("x_scrapername") or entry.get("orgTitle")
             search, game_id = screen_selection(settings, args.emugif_id, title)
-        media_job(scraper, platform, folder, target, media_game, search=search, game_id=game_id)
+        scrape_to_jsondb(scraper, platform, folder, target, media_game, args.json_file,
+                         search=search, game_id=game_id)
     return 0
 
 
@@ -260,7 +290,7 @@ def main(argv=None):
         if args.command == "scrape":
             args.roms_root = rom_root(args, settings)
             with card_lock_if_apply(args):
-                return scrape_rom(args, client)
+                return scrape_rom(args, settings, client)
         if args.command == "update-json" and (args.scrape or args.chdman is not None):
             return replace_and_scrape(args, settings, client)
         return rom_sync.run(args)

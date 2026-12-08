@@ -4,6 +4,7 @@ import io
 import json
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -100,3 +101,32 @@ class Ps2ChdUpdateTest(unittest.TestCase):
         tool.assert_called_once_with(Path("chdman.exe"), "help", "createdvd")
         self.assertEqual(self.target.read_bytes(), b"previous CHD")
         self.assertEqual(self.db.read_bytes(), original_db)
+
+    def test_zip_selects_verified_iso_and_rejects_ambiguous_unverified_zip(self):
+        package = self.source.with_suffix(".zip")
+        with zipfile.ZipFile(package, "w") as archive:
+            archive.writestr("../disc.iso", self.iso)
+            archive.writestr("another.iso", self.iso[:-1] + b"\x01")
+        self.command[self.command.index(str(self.source))] = str(package)
+        expected_sha1 = hashlib.sha1(self.iso).hexdigest()
+
+        def invoke(_, command, *arguments):
+            if command == "help":
+                return "chdman.exe createdvd [options]"
+            if command == "createdvd":
+                self.assertEqual(arguments[1].name, "source.iso")
+                self.assertEqual(arguments[1].read_bytes(), self.iso)
+                arguments[-1].write_bytes(b"verified CHD")
+            if command == "info":
+                digest = expected_sha1 if arguments[-1].read_bytes() == b"verified CHD" else "0" * 40
+                return f"Data SHA1: {digest}\nMetadata: Tag='DVD '\n"
+            return ""
+
+        with patch.object(chd, "run_chdman", side_effect=invoke):
+            result, output = self.run_update("--apply")
+            self.assertEqual(result, 0, output)
+            self.command[-2:] = ["--unverified"]
+            result, output = self.run_update()
+            self.assertEqual(result, 1, output)
+            self.assertIn("找到 2 个", output)
+        self.assertEqual(self.target.read_bytes(), b"verified CHD")

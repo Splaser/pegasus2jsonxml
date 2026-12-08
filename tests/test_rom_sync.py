@@ -192,6 +192,20 @@ class UpdateJsonTest(unittest.TestCase):
             self.assertEqual(archive.read("original/Game (Japan).sfc"), b"translated game")
         self.assertIn("[已是相同内容]", self.run_update())
 
+    def test_gba_zip_replacement_keeps_name_and_refreshes_hash(self):
+        folder = self.configure("GBA", "0001.zip")
+        target = folder / "0001.zip"
+        with zipfile.ZipFile(target, "w") as archive:
+            archive.writestr("Original.gba", b"old GBA")
+        self.args.file = self.root / "new.gba"
+        self.args.file.write_bytes(b"new GBA")
+        self.assertIn("[已更新]", self.run_update())
+        self.assertEqual(list(folder.iterdir()), [target])
+        with zipfile.ZipFile(target) as archive:
+            self.assertEqual(archive.read("Original.gba"), b"new GBA")
+        record, = json.loads(self.args.json_file.read_bytes())["games"][0]["rom_hashes"]
+        self.assertEqual(record["sha256_full"], hashlib.sha256(target.read_bytes()).hexdigest())
+
     def test_verified_ps1_selects_explicit_disc_and_keeps_other_disc(self):
         folder = self.configure("PS1", "双盘\\Disc A.chd", "双盘/Disc B.chd")
         discs = folder / "双盘"

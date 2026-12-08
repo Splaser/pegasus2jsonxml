@@ -39,9 +39,9 @@ def collection_db(root, folder, platform):
     return default if not actual.exists() and default.is_file() else actual
 
 
-def new_game(entry, relative_path):
+def new_game(entry, paths):
     game = {"game": " ".join(rom_sync.release_label(entry).split()),
-            "file": relative_path, "roms": [relative_path]}
+            "file": paths[0], "roms": paths}
     if original := entry.get("orgTitle"):
         game["x_scrapername"] = " ".join(original.split())
     return game
@@ -60,10 +60,8 @@ def register_roms(folder, installs, jsondb_root, backup_root):
     db_index = {key: game for game in (db or {}).get("games", []) for key in rom_keys(game)}
     added = []
     to_save = []
-    for entry, target in installs:
-        relative = target.relative_to(folder).as_posix()
+    def register(relative, game):
         key = path_key(relative)
-        game = card_index.get(key) or db_index.get(key) or new_game(entry, relative)
         if key not in card_index:
             # Older JSONDBs can use file/files instead of roms.
             if not game.get("roms"):
@@ -73,6 +71,19 @@ def register_roms(folder, installs, jsondb_root, backup_root):
         if key not in db_index:
             to_save.append(game)
             db_index.update(dict.fromkeys(rom_keys(game), game))
+
+    for entry, targets in installs:
+        new_paths = []
+        for target in targets:
+            relative = target.relative_to(folder).as_posix()
+            key = path_key(relative)
+            game = card_index.get(key) or db_index.get(key)
+            if game:
+                register(relative, game)
+            else:
+                new_paths.append(relative)
+        if new_paths:
+            register(new_paths[0], new_game(entry, new_paths))
 
     if added:
         with tempfile.TemporaryDirectory(dir=folder, prefix=".tf-pegasus-") as temporary:
@@ -101,17 +112,27 @@ def register_roms(folder, installs, jsondb_root, backup_root):
         print(f"[Pegasus 新增 {len(added)} 项] {path}")
 
     if db is None:
-        jsondb_root.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=jsondb_root) as temporary:
             staged = export_platform_to_json(db_path.stem, folder.name, str(path), out_root=temporary)
-            Path(staged).replace(db_path)
-        print(f"[已建立 JSONDB] {db_path}")
-    elif to_save:
+            db = rom_sync.read_settings(Path(staged))
+        created = True
+    else:
+        created = False
         for game in to_save:
             row = build_game_json(game, header, db.get("platform") or folder.name, media_dirs={})
-            row.pop("rom_hashes", None)
             db.setdefault("games", []).append(row)
+
+    rows = {key: game for game in db["games"] for key in rom_keys(game)}
+    changed = created or bool(to_save)
+    for _, targets in installs:
+        for target in targets:
+            row = rows[path_key(target.relative_to(folder).as_posix())]
+            changed |= rom_sync.refresh_rom_hash(row, folder, target)
+    if changed:
         rom_sync.save_catalog(db_path, db)
+    if created:
+        print(f"[已建立 JSONDB] {db_path}")
+    elif to_save:
         print(f"[JSONDB 新增 {len(to_save)} 项] {db_path}")
     return db_path, card_index
 
