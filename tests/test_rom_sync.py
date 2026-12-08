@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 import zipfile
+import zlib
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -244,6 +245,37 @@ class UpdateJsonTest(unittest.TestCase):
         self.assertTrue(updated[1]["exists"])
         self.assertEqual(updated[1]["rom_rel"], old_record["rom_rel"])
         self.assertEqual(updated[1]["sha256_full"], hashlib.sha256(payload).hexdigest())
+
+    def test_verified_ps1_chd_uses_header_sha1_and_whole_file_crc32(self):
+        folder = self.configure("PS1", "game.chd")
+        target = folder / "game.chd"
+        target.write_bytes(b"old CHD")
+        self.args.file = self.root / "release.chd"
+        header_sha1 = hashlib.sha1(b"disc data and metadata").hexdigest()
+        header = bytearray(124)
+        header[:16] = b"MComprHD" + (124).to_bytes(4, "big") + (5).to_bytes(4, "big")
+        header[84:104] = bytes.fromhex(header_sha1)
+        payload = bytes(header) + b"compressed disc"
+        self.args.file.write_bytes(payload)
+        self.args.unverified = False
+        self.args.emugif_id = "7"
+        site_game = rom_sync.normalize({
+            "id": "7", "title": "站点游戏名", "consoleType": "ps",
+            "roms": [{
+                "extension": "chd", "romSize": len(payload), "romSHA1": header_sha1,
+                "romCRC": f"{zlib.crc32(payload):08x}",
+            }],
+        })
+        self.args.catalog.write_text(json.dumps({"games": [site_game]}), encoding="utf-8")
+
+        self.args.file.write_bytes(payload[:-1] + b"?")
+        with self.assertRaisesRegex(ValueError, "找到 0 个"):
+            self.run_update()
+        self.assertEqual(target.read_bytes(), b"old CHD")
+
+        self.args.file.write_bytes(payload)
+        self.assertIn("[已更新]", self.run_update())
+        self.assertEqual(target.read_bytes(), payload)
 
     def test_ps2_replace_failure_leaves_target_intact(self):
         folder = self.configure("PS2", "God of War (USA).iso")

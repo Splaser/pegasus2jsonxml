@@ -33,6 +33,7 @@ CATALOG = PROJECT_ROOT / "emugif_catalog.json"
 CONFIG = PROJECT_ROOT / "tf_updater.json"
 PAGE_SIZE = 30
 BUFFER_SIZE = 1024 * 1024
+CHD_SHA1_LAYOUTS = {3: (120, 80), 4: (108, 48), 5: (124, 84)}
 SGT = timezone(timedelta(hours=8))
 PLATFORMS = {
     "gb": ("GB", "gb"), "gbc": ("GBC", "gbc"), "gba": ("GBA", "gba"),
@@ -215,10 +216,25 @@ def destination_dir(args, game):
     return target
 
 
+def chd_header_sha1(block):
+    if len(block) < 16 or not block.startswith(b"MComprHD"):
+        return ""
+    header_size = int.from_bytes(block[8:12], "big")
+    version = int.from_bytes(block[12:16], "big")
+    expected_size, offset = CHD_SHA1_LAYOUTS.get(version, (0, 0))
+    if header_size != expected_size or not offset or len(block) < header_size:
+        return ""
+    digest = block[offset:offset + 20]
+    return digest.hex() if any(digest) else ""
+
+
 def read_hashes(source, max_bytes, output=None):
     size = crc = 0
     sha1 = hashlib.sha1()
+    chd_sha1 = ""
     while chunk := source.read(BUFFER_SIZE):
+        if size == 0:
+            chd_sha1 = chd_header_sha1(chunk)
         size += len(chunk)
         if size > max_bytes:
             raise ValueError("文件超过预期大小或 --max-mib 指定的上限")
@@ -226,12 +242,23 @@ def read_hashes(source, max_bytes, output=None):
         crc = zlib.crc32(chunk, crc)
         if output is not None:
             output.write(chunk)
-    return {"size": size, "sha1": sha1.hexdigest(), "crc32": f"{crc:08x}"}
+    hashes = {"size": size, "sha1": sha1.hexdigest(), "crc32": f"{crc:08x}"}
+    if chd_sha1:
+        hashes["chd_sha1"] = chd_sha1
+    return hashes
 
 
 def verified(hashes, rom):
-    checksum = "sha1" if rom["sha1"] else "crc32"
-    return hashes["size"] == rom["size"] and hashes[checksum] == rom[checksum]
+    if hashes["size"] != rom["size"]:
+        return False
+    if not rom["sha1"]:
+        return hashes["crc32"] == rom["crc32"]
+    if hashes["sha1"] == rom["sha1"]:
+        return True
+    # EmuGIF can publish the CHD header SHA-1 alongside a whole-file CRC32.
+    return (rom["extension"] == "chd"
+            and hashes.get("chd_sha1") == rom["sha1"]
+            and hashes["crc32"] == rom["crc32"])
 
 
 def zip_members(archive, rom):
