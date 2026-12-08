@@ -13,7 +13,8 @@ def run_chdman(binary, command, *arguments):
                                 text=True, errors="replace", check=False)
     except OSError as error:
         raise ValueError(f"无法运行 chdman：{binary}（{error}）") from error
-    if result.returncode:
+    # chdman exits with status 1 after printing help, including for valid commands.
+    if result.returncode and not (command == "help" and result.returncode == 1):
         message = (result.stderr or result.stdout).strip().splitlines()
         detail = message[-1] if message else f"退出码 {result.returncode}"
         raise ValueError(f"chdman {command} 失败：{detail}")
@@ -50,6 +51,8 @@ def prepare_dvd_update(args, platform, target):
     source = args.file
     if platform != "ps2" or source.suffix.lower() != ".iso" or target.suffix.lower() != ".chd":
         raise ValueError("--chdman 适用于将 PS2 DVD 的 .iso 更新到现有 JSONDB 的 .chd 路径")
+    if not re.search(r"\bcreatedvd\s+\[options\]", run_chdman(args.chdman, "help", "createdvd")):
+        raise ValueError(f"此版本的 chdman 不支持 createdvd，请指定支持该命令的版本：{args.chdman}")
     maximum = args.max_mib * rom_sync.BUFFER_SIZE
     size = source.stat().st_size
     if not 17 * 2048 <= size <= maximum or size % 2048:

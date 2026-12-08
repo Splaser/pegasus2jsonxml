@@ -45,6 +45,8 @@ class Ps2ChdUpdateTest(unittest.TestCase):
         expected_sha1 = hashlib.sha1(self.iso).hexdigest()
 
         def invoke(_, command, *arguments):
+            if command == "help":
+                return "chdman.exe createdvd [options]"
             if command == "createdvd":
                 arguments[-1].write_bytes(b"validated CHD test payload")
             if command == "info":
@@ -57,20 +59,29 @@ class Ps2ChdUpdateTest(unittest.TestCase):
         with patch.object(chd, "run_chdman", side_effect=invoke) as tool:
             result, output = self.run_update()
             self.assertEqual(result, 0, output)
-            tool.assert_not_called()
+            tool.assert_called_once_with(Path("chdman.exe"), "help", "createdvd")
             self.assertEqual(self.target.read_bytes(), b"previous CHD")
-            result, output = self.run_update("--apply")
-            self.assertEqual(result, 0, output)
-            self.assertEqual([call.args[1] for call in tool.call_args_list], ["info", "createdvd", "verify", "info"])
+            self.assertEqual(self.db.read_bytes(), original_db)
             tool.reset_mock()
             result, output = self.run_update("--apply")
             self.assertEqual(result, 0, output)
-            self.assertEqual([call.args[1] for call in tool.call_args_list], ["info", "verify"])
+            self.assertEqual([call.args[1] for call in tool.call_args_list],
+                             ["help", "info", "createdvd", "verify", "info"])
+            updated_db = self.db.read_bytes()
+            record, = json.loads(updated_db)["games"][0]["rom_hashes"]
+            self.assertEqual(record["sha256_full"], hashlib.sha256(self.target.read_bytes()).hexdigest())
+            self.db.write_bytes(original_db)
+            tool.reset_mock()
+            result, output = self.run_update("--apply")
+            self.assertEqual(result, 0, output)
+            self.assertEqual([call.args[1] for call in tool.call_args_list], ["help", "info", "verify"])
         self.assertEqual(self.target.read_bytes(), b"validated CHD test payload")
-        self.assertEqual(self.db.read_bytes(), original_db)
+        self.assertEqual(self.db.read_bytes(), updated_db)
 
     def test_chd_with_different_disc_data_leaves_card_file_intact(self):
         def invoke(_, command, *arguments):
+            if command == "help":
+                return "chdman.exe createdvd [options]"
             if command == "createdvd":
                 arguments[-1].write_bytes(b"wrong CHD test payload")
             return f"Data SHA1: {'0' * 40}\nMetadata: Tag='DVD '\n" if command == "info" else ""
@@ -79,3 +90,13 @@ class Ps2ChdUpdateTest(unittest.TestCase):
             result, output = self.run_update("--apply")
         self.assertEqual(result, 1, output)
         self.assertEqual(self.target.read_bytes(), b"previous CHD")
+
+    def test_old_chdman_is_rejected_in_preview_before_any_write(self):
+        original_db = self.db.read_bytes()
+        with patch.object(chd, "run_chdman", return_value="chdman.exe createcd [options]") as tool:
+            result, output = self.run_update()
+        self.assertEqual(result, 1, output)
+        self.assertIn("不支持 createdvd", output)
+        tool.assert_called_once_with(Path("chdman.exe"), "help", "createdvd")
+        self.assertEqual(self.target.read_bytes(), b"previous CHD")
+        self.assertEqual(self.db.read_bytes(), original_db)

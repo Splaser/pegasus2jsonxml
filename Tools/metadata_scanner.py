@@ -455,7 +455,7 @@ def extract_libretro_core(launch_block: str) -> Optional[str]:
     return m.group(1)
 
 
-def _infer_default_media_base(game_dict: Dict) -> Optional[str]:
+def infer_default_media_base(game_dict: Dict) -> Optional[str]:
     """
     Infer the media directory from ROM paths, not from the display title.
 
@@ -484,7 +484,7 @@ def _infer_default_media_base(game_dict: Dict) -> Optional[str]:
 
 
 def default_game_assets(game_dict: Dict) -> Dict[str, str]:
-    media_base = _infer_default_media_base(game_dict)
+    media_base = infer_default_media_base(game_dict)
     if not media_base:
         return {}
 

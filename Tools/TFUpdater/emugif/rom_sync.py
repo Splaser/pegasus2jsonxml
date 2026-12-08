@@ -19,6 +19,8 @@ from typing import BinaryIO
 from urllib.parse import unquote, urlencode, urljoin, urlsplit
 from urllib.request import Request, urlopen
 
+from Tools.rom_scanner import HEADER_BYTES, RomHasher
+
 from .baidu_download import download_baidu
 from .baidu_share import BaiduShare, ROM_SUFFIXES, find_files
 
@@ -48,6 +50,7 @@ PLATFORMS = {
     "sms": ("SMS", "sms"), "xbox": ("Xbox", "iso"),
 }
 JSON_PLATFORMS = {"SFC": "snes", "PS1": "ps", "PS2": "ps2"}
+JSONDB_LOCK = ".tf-updater-jsondb.lock"
 
 
 def positive_int(value):
@@ -175,12 +178,25 @@ def direct_links(game, rom):
             yield link
 
 
+def is_hack_directory(name):
+    name = name.casefold()
+    return name == "hack" or name.endswith(" hack")
+
+
+def reject_hack_rom_path(folder, target, resolved):
+    directories = (*target.relative_to(folder).parts[:-1], *resolved.relative_to(folder).parts[:-1])
+    if any(is_hack_directory(part) for part in directories):
+        raise ValueError(f"跳过 hack 目录：{target.parent}")
+
+
 def destination_dir(args, game):
     platform = game["consoleType"]
     default = PLATFORMS[platform][0]
     name = dict(args.folder).get(platform, default)
     if name in {"", ".", ".."} or re.search(r'[<>:"/\\|?*\x00-\x1f]', name) or name.endswith((" ", ".")):
         raise ValueError(f"平台目录名无效：{name}")
+    if is_hack_directory(name):
+        raise ValueError(f"跳过 hack 目录：{name}")
     if not args.roms_root.is_dir():
         raise ValueError(f"找不到 ROM 根目录：{args.roms_root}")
     root = args.roms_root.resolve(strict=True)
@@ -222,11 +238,11 @@ def installed_paths(folder, recursive):
     if not recursive:
         yield from folder.iterdir()
         return
-    root = folder.resolve()
-    for parent, dirs, files in os.walk(folder):
+    for parent, dirs, files in os.walk(folder.resolve()):
         directory = Path(parent)
         dirs[:] = [name for name in dirs if name.casefold() != "media" and not name.startswith(".")
-                   and not (directory / name).is_symlink() and (directory / name).resolve().is_relative_to(root)]
+                   and not is_hack_directory(name)
+                   and (directory / name).resolve() == directory / name]
         yield from (directory / name for name in files)
 
 
@@ -518,8 +534,9 @@ def import_directory(args, games, *, on_installed=None):
     return int(bool(failures))
 
 
-def json_target(args):
-    data = json.loads(args.json_file.read_text(encoding="utf-8-sig"))
+def json_target(args, data=None):
+    if data is None:
+        data = read_settings(args.json_file)
     platform = JSON_PLATFORMS.get(str(data.get("platform", "")).upper())
     if not platform:
         raise ValueError("update-json 支持 jsondb 的 SFC、PS1 和 PS2")
@@ -555,8 +572,10 @@ def json_target(args):
         raise ValueError(f"JSON ROM 路径无效：{selection}")
     folder = destination_dir(args, {"consoleType": platform})
     target = folder.joinpath(*parts)
-    if target.is_symlink() or not target.resolve().is_relative_to(folder.resolve()):
+    resolved = target.resolve()
+    if target.is_symlink() or not resolved.is_relative_to(folder):
         raise ValueError(f"JSON ROM 路径指向机种目录之外或使用了符号链接：{target}")
+    reject_hack_rom_path(folder, target, resolved)
     if target.exists() and not target.is_file():
         raise ValueError(f"目标路径不是普通文件：{target}")
     return platform, game, target
@@ -673,9 +692,52 @@ def update_json(args):
         asset, hashes = matches[0]
         print(f"[{'准备写入' if args.apply else '预览'}] {game['game']}：{asset.label} → {target}")
         if args.apply:
+            apply_rom_update(args, target, replacement=(asset, hashes, max_bytes))
+
+
+@contextmanager
+def update_lock(root, filename=".tf-updater.lock"):
+    lock = root / filename
+    try:
+        handle = lock.open("xb")
+    except FileExistsError:
+        raise ValueError(f"此目录有更新锁：{lock}。确认没有更新器运行后可移除残留锁。") from None
+    try:
+        with handle:
+            yield
+    finally:
+        lock.unlink(missing_ok=True)
+
+
+def apply_rom_update(args, target, *, replacement=None):
+    db_path = args.json_file.resolve()
+    with update_lock(db_path.parent, JSONDB_LOCK):
+        data = read_settings(db_path)
+        platform, game, current_target = json_target(args, data)
+        if current_target != target:
+            raise ValueError("JSON ROM 路径在更新期间发生变化")
+        if replacement is not None:
+            asset, hashes, maximum = replacement
             target.parent.mkdir(parents=True, exist_ok=True)
             with asset.open_source() as source:
-                save_update(source, target, asset, hashes, max_bytes)
+                save_update(source, target, asset, hashes, maximum)
+
+        folder = destination_dir(args, {"consoleType": platform})
+        relative = target.relative_to(folder).as_posix()
+        size, digest, header = RomHasher().hash_rom(target)
+        update = {"exists": True, "size": size, "sha256_full": digest,
+                  "md5_header": header, "header_bytes": HEADER_BYTES}
+        records = game.get("rom_hashes") or []
+        for record in records:
+            if (record.get("rom_rel") or "").replace("\\", "/") == relative:
+                if all(record.get(key) == value for key, value in update.items()):
+                    return
+                record.update(update)
+                break
+        else:
+            records.append({"rom_rel": relative, **update})
+        game["rom_hashes"] = records
+        save_catalog(db_path, data)
 
 
 def platform_folder(value):

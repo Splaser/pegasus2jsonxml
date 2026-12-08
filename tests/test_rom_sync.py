@@ -141,15 +141,20 @@ class UpdateJsonTest(unittest.TestCase):
         self.assertIn("[预览]", self.run_update())
         self.assertEqual(list(folder.iterdir()), [target])
         self.assertEqual(target.read_bytes(), original)
+        self.assertEqual(self.args.json_file.read_bytes(), json_before)
         self.args.apply = True
         self.assertIn("[已更新]", self.run_update())
         self.assertEqual(list(folder.iterdir()), [target])
         with zipfile.ZipFile(target) as archive:
             self.assertEqual(archive.namelist(), ["0001.游戏[简].smc"])
             self.assertEqual(archive.read("0001.游戏[简].smc"), b"new version")
+        updated_json = self.args.json_file.read_bytes()
+        record, = json.loads(updated_json)["games"][0]["rom_hashes"]
+        self.assertEqual(record["size"], target.stat().st_size)
+        self.assertEqual(record["sha256_full"], hashlib.sha256(target.read_bytes()).hexdigest())
         self.assertIn("[已是相同内容]", self.run_update())
         self.assertEqual(list(folder.iterdir()), [target])
-        self.assertEqual(self.args.json_file.read_bytes(), json_before)
+        self.assertEqual(self.args.json_file.read_bytes(), updated_json)
 
     def test_cli_uses_configured_directories_and_allows_root_override(self):
         folder = self.configure("SFC", "game.zip")
@@ -194,6 +199,11 @@ class UpdateJsonTest(unittest.TestCase):
         first, second = discs / "Disc A.chd", discs / "Disc B.chd"
         first.write_bytes(b"first disc")
         second.write_bytes(b"old second disc")
+        first_record = {"rom_rel": "双盘\\Disc A.chd", "exists": True, "size": first.stat().st_size}
+        old_record = {"rom_rel": "双盘\\Disc B.chd", "exists": False, "size": None}
+        db = json.loads(self.args.json_file.read_bytes())
+        db["games"][0]["rom_hashes"] = [first_record, old_record]
+        self.args.json_file.write_text(json.dumps(db), encoding="utf-8")
         payload = b"new second disc"
         with zipfile.ZipFile(self.args.file, "w") as archive:
             archive.writestr("unknown.chd", payload)
@@ -214,6 +224,12 @@ class UpdateJsonTest(unittest.TestCase):
         self.assertEqual(first.read_bytes(), b"first disc")
         self.assertEqual(second.read_bytes(), payload)
         self.assertCountEqual(discs.iterdir(), [first, second])
+        updated = json.loads(self.args.json_file.read_bytes())["games"][0]["rom_hashes"]
+        self.assertEqual(len(updated), 2)
+        self.assertEqual(updated[0], first_record)
+        self.assertTrue(updated[1]["exists"])
+        self.assertEqual(updated[1]["rom_rel"], old_record["rom_rel"])
+        self.assertEqual(updated[1]["sha256_full"], hashlib.sha256(payload).hexdigest())
 
     def test_ps2_replace_failure_leaves_target_intact(self):
         folder = self.configure("PS2", "God of War (USA).iso")
@@ -246,6 +262,17 @@ class UpdateJsonTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "找到 0 个"):
             self.run_update()
         self.assertEqual(list(folder.iterdir()), [target])
+        self.assertEqual(target.read_bytes(), b"old chd")
+
+    def test_rejects_replacing_roms_in_hack_directories(self):
+        folder = self.configure("PS2", "Game HACK/Existing.chd")
+        target = folder / "Game HACK" / "Existing.chd"
+        target.parent.mkdir()
+        target.write_bytes(b"old chd")
+        self.args.file = self.root / "new.chd"
+        self.args.file.write_bytes(b"new chd")
+        with self.assertRaisesRegex(ValueError, "跳过 hack"):
+            self.run_update()
         self.assertEqual(target.read_bytes(), b"old chd")
 
 

@@ -1,12 +1,11 @@
 import io
 import tempfile
-from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
 
 from Tools.export_to_json import build_game_json, export_platform_to_json
-from Tools.metadata_scanner import parse_pegasus_metadata
+from Tools.metadata_scanner import infer_default_media_base, parse_pegasus_metadata
 from Tools.metadata_writer import dump_pegasus_metadata, write_pegasus_game
 from Utils.helpers import slugify
 
@@ -32,20 +31,6 @@ def metadata_path(folder):
 def read_collection(folder):
     path = metadata_path(folder)
     return parse_pegasus_metadata(str(path), infer_assets=False) if path.is_file() else ({}, [])
-
-
-@contextmanager
-def update_lock(root, filename=".tf-updater.lock"):
-    lock = root / filename
-    try:
-        handle = lock.open("xb")
-    except FileExistsError:
-        raise ValueError(f"此目录有更新锁：{lock}。确认没有更新器运行后可移除残留锁。") from None
-    try:
-        with handle:
-            yield
-    finally:
-        lock.unlink(missing_ok=True)
 
 
 def collection_db(root, folder, platform):
@@ -132,11 +117,10 @@ def register_roms(folder, installs, jsondb_root, backup_root):
 
 
 def media_location(folder, rom, game):
-    primary = (game.get("file") or next(iter(game.get("roms") or []), None)) if game else None
-    stem = Path((primary or rom.relative_to(folder).as_posix()).replace("\\", "/")).stem
-    if not stem or stem in {".", ".."} or ":" in stem:
-        raise ValueError(f"无效的媒体目录名：{stem}")
-    directory = folder / "media" / stem
+    name = infer_default_media_base(game or {}) or rom.stem
+    if not name or name in {".", ".."} or ":" in name:
+        raise ValueError(f"无效的媒体目录名：{name}")
+    directory = folder / "media" / name
     if not directory.resolve().is_relative_to(folder.resolve()):
         raise ValueError(f"媒体目录指向机种目录之外：{directory}")
     return directory

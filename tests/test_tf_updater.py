@@ -72,3 +72,29 @@ class CardUpdateTest(unittest.TestCase):
         self.assertEqual(list(self.card.rglob("*.gba")), [rom])
         db = json.loads((self.root / "jsondb" / "gba.json").read_text(encoding="utf-8"))
         self.assertEqual([item["file"] for item in db["games"]], ["folder/Existing.gba"])
+
+    def test_existing_hack_rom_is_not_registered_in_regular_collection(self):
+        self.write_catalog()
+        rom = self.card / "HACK" / "Existing.gba"
+        rom.parent.mkdir()
+        rom.write_bytes(self.rom)
+        self.run_update("--apply")
+        self.assertEqual(rom.read_bytes(), self.rom)
+        self.assertEqual(self.metadata.read_bytes(), self.original)
+        self.assertFalse((self.root / "jsondb" / "gba.json").exists())
+
+    def test_scrape_preview_uses_shared_multidisc_media_directory(self):
+        card = self.card.parent / "PS1"
+        first, second = card / "Game" / "Disc 1.chd", card / "Game" / "Disc 2.chd"
+        first.parent.mkdir(parents=True)
+        first.touch()
+        second.touch()
+        (card / "metadata.pegasus.txt").write_text(
+            "collection: PS1\n\ngame: Game\nfile: Game/Disc 1.chd\nfile: Game/Disc 2.chd\n",
+            encoding="utf-8",
+        )
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            status = tf_updater.main(["--config", str(self.config), "scrape", "ps", "Game/Disc 2.chd"])
+        self.assertEqual(status, 0, output.getvalue())
+        self.assertTrue(output.getvalue().strip().endswith(str(card / "media" / "Game")))

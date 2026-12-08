@@ -135,7 +135,7 @@ def update_card(args, settings, scraper):
             result = rom_sync.sync(args, games, on_installed=remember)
         if installed:
             jsondb.mkdir(parents=True, exist_ok=True)
-            with collection.update_lock(jsondb, ".tf-updater-jsondb.lock"):
+            with rom_sync.update_lock(jsondb, rom_sync.JSONDB_LOCK):
                 for folder, matches in installed.items():
                     installs = [(entry, target) for target, entry in matches.items()]
                     try:
@@ -153,7 +153,7 @@ def card_lock_if_apply(args):
         return nullcontext()
     if not args.roms_root.is_dir():
         raise ValueError(f"找不到 ROM 根目录：{args.roms_root}")
-    return collection.update_lock(args.roms_root)
+    return rom_sync.update_lock(args.roms_root)
 
 
 def scrape_rom(args, scraper):
@@ -163,8 +163,10 @@ def scrape_rom(args, scraper):
     if relative.anchor or not relative.parts or ".." in relative.parts:
         raise ValueError("ROM 路径应相对于机种目录")
     target = folder.joinpath(*relative.parts)
-    if not target.is_file() or not target.resolve().is_relative_to(folder.resolve()):
+    resolved = target.resolve()
+    if not target.is_file() or not resolved.is_relative_to(folder):
         raise ValueError(f"找不到机种目录中的 ROM：{target}")
+    rom_sync.reject_hack_rom_path(folder, target, resolved)
     key = collection.path_key(target.relative_to(folder).as_posix())
     _, games = collection.read_collection(folder)
     game = next((game for game in games if key in collection.rom_keys(game)), {})
@@ -190,6 +192,8 @@ def replace_and_scrape(args, settings, scraper):
                 # ISO-only catalog hashes have already been checked against the source disc.
                 prepared.unverified = args.unverified or verified_iso
                 rom_sync.update_json(prepared)
+            elif args.apply:
+                rom_sync.apply_rom_update(args, target)
         if not args.scrape:
             return 0
         key = collection.path_key(target.relative_to(folder).as_posix())
