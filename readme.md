@@ -10,6 +10,7 @@ Pegasus2JSONXML 用于维护复古掌机和 Android 前端的 ROM 库。项目�
 | 导出或写回前端配置 | `main.py`、`write_metadata_to_tf.py` | Pegasus 配置、Daijisho XML 和封面、ES-DE 列表和媒体、RetroArch 单游戏 override |
 | 导入新游戏和补媒体 | `tf_updater.py update`、`scrape` | 按 EmuGIF 清单下载 HTTPS 直链或识别已下载的 ROM，登记 Pegasus 和 JSONDB，可通过 ScreenScraper 补媒体 |
 | 替换现有条目的 ROM | `tf_updater.py update-json` | SFC、GBA、PS1、PS2。按 JSONDB 的游戏条目和原路径写回 |
+| 批量换版一个机种目录 | `tf_updater.py update-folder` | SFC、GBA、PS1、PS2。校验卡上版本并按发布分支匹配，也支持用 JSONDB ID 指定版本 |
 | 检查和维护本地库 | `scan_ignore_files.py`、`scan_missing_media.py`、`set_core_override.py`、`Tools/PS2Rename/` | 检查误入忽略列表的游戏和缺失媒体，修改 core，辅助 PS2 ROM 和媒体重命名 |
 
 ## TF 卡游戏更新器
@@ -94,6 +95,42 @@ py -3 .\tf_updater.py download-baidu --path '/roms/game.chd' --out-dir 'D:\Downl
 ```
 
 `probe-baidu` 负责浏览分享目录。`download-baidu` 用 aria2 下载「我的网盘」中的已授权文件，凭据从本地环境变量 `BAIDU_ACCESS_TOKEN` 读取，交互式终端也可输入。下载后用 `update-json` 替换已有游戏，或用 `update --from-dir` 导入新游戏。
+
+### 按目录批量更新 EasyWin ROM
+
+```powershell
+# 刷新 PS1 的 EmuGIF 清单并预览
+py -3 .\tf_updater.py update-folder 'F:\roms\PS1' --refresh
+
+# 实际覆盖。也可加 --from-dir 指定本地的 ROM 或 ZIP 下载目录
+py -3 .\tf_updater.py update-folder 'F:\roms\PS1' --apply
+```
+
+目录可以写成 `PS1` 或 TF 卡上的绝对路径。用 `--refresh` 会抓取该机种的全部清单并保存到本地，再执行预览或写卡。需要限制刷新范围时加 `--pages`。本地下载、HTTPS 直链和「我的网盘」已授权路径都可作为来源。只给出百度分享页的条目，可先用 `probe-baidu` 找文件并保存到自己的网盘。
+
+批量更新会同时检查 Pegasus 和 JSONDB 文件路径。自动选版要求先用校验值认出卡上的版本，再按同名、语言、汉化发布者和发布日期选同一分支的新版。对于手工重压的 CHD、清单缺少发布信息的条目，或要指定某个分支时，可在本地 `tf_updater.json` 添加 `folder_updates`（与 `roms_root` 同级）。
+
+```json
+{
+  "folder_updates": {
+    "GBA": {
+      "exclude": ["500.宝可梦 火红[简].zip"]
+    },
+    "PS1": {
+      "releases": {
+        "JSONDB里的游戏ID": {
+          "emugif_id": "11753",
+          "rom_paths": ["异度装甲 汉化版/Xenogears (Disc 1).chd", "异度装甲 汉化版/Xenogears (Disc 2).chd"]
+        }
+      }
+    }
+  }
+}
+```
+
+`exclude` 接受 JSONDB ID、游戏名和相对路径。手动指定多盘版本时，`rom_paths` 按发布盘号列出卡上的相对路径。按需加同顺序的 `baidu_paths`，填写「我的网盘」中的文件路径。多盘文件全部校验并写入临时文件后才开始原位替换。每个 ROM 独立替换并读回校验，写卡中途遇到错误时，可按输出记录重跑。
+
+批量运行会排除 Hack 和保护项，列出未收录、缺文件、来源不明等条目。已有 PBP 继续使用 PBP。需要把 PS2 DVD ISO 转为 CHD 时，可用现有的单游戏 `update-json --chdman` 流程。
 
 ---
 
@@ -710,14 +747,11 @@ Daijisho 平台模板 JSON 和数据库直写不属于这个导出：平台/Play
 
 ## 后续 TODO
 
-### 按目录一条命令更新 EasyWin 游戏
+### 按目录换版的后续验证
 
-目标是给更新器一个 TF 卡机种目录（例如 `F:\roms\PS1`），就能预览或批量更新该目录下的 EasyWin ROM。这是要开发的功能。目前测试现有游戏换版时，仍使用上文的 `update-json`。
-
-- 从指定目录的 Pegasus 配置和本地 JSONDB 确定游戏条目、ROM 路径和盘号，无需逐个传游戏 ID。识别已有文件、缺失文件和未收录游戏，批量覆盖只处理已经有 ROM 的条目。
-- 对照 EmuGIF 清单判断可更新的版本，优先使用校验值、明确的发布版本和盘号。同名异版、无法确认的来源、Hack 目录和明确保护的自改 ROM 都应跳过并说明原因。
-- 复用现有的 HTTPS 直链、百度网盘和本地下载文件流程。收齐并验证同一版本的所有光盘后再更新多盘游戏。保留目标文件名、扩展名和 Pegasus 启动路径，按现有策略原位覆盖。
-- 默认预览，显式确认后写卡。输出已更新、已是最新版、跳过和失败的结果，便于中断后重跑。先用 SFC/GBA 的 ZIP，以及 PS1/PS2 的 CHD 和多盘条目实测。
+- 在实际 TF 卡上跑完整预览和小批量换版，覆盖 SFC/GBA 的 ZIP、PS1 多盘 CHD 和 PS2 CHD。
+- 提高重压过的 CHD、同名不同汉化分支和缺校验记录条目的版本识别覆盖率。
+- 扩展按目录更新对 PS2 DVD ISO 转 CHD 和百度分享页来源的处理。
 
 ### 其他计划
 

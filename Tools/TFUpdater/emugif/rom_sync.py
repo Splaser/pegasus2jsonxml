@@ -83,11 +83,12 @@ def web_link(value):
 
 
 def normalize(row):
-    fields = ("id", "consoleType", "title", "orgTitle", "version", "fixVersion", "language")
+    fields = ("id", "consoleType", "title", "orgTitle", "version", "fixVersion", "language", "sourceRom")
     game = {key: str(row.get(key) or "").strip() for key in fields}
     if not game["id"].isascii() or not game["id"].isdecimal() or not game["title"] or not game["consoleType"]:
         raise ValueError("更新日志中出现缺少 ID、游戏名或平台的条目")
     game["updateTime"] = positive_int(row.get("updateTime"))
+    game["publishTime"] = positive_int(row.get("publishTime"))
     game["links"] = list(dict.fromkeys(
         link for index in range(1, 5) if (link := web_link(row.get(f"link{index}")))
     ))
@@ -97,15 +98,16 @@ def normalize(row):
             "size": positive_int(rom.get("romSize")),
             "sha1": hex_digest(rom.get("romSHA1"), 40),
             "crc32": hex_digest(rom.get("romCRC"), 8),
+            "discId": str(rom["discId"]) if rom.get("discId") is not None else "",
         }
         for rom in row.get("roms") or []
     ]
     return game
 
 
-def fetch_page(start):
+def fetch_page(start, console_type="update"):
     form = urlencode({
-        "consoleType": "update", "limit": PAGE_SIZE, "start": start,
+        "consoleType": console_type, "limit": PAGE_SIZE, "start": start,
         "match": "", "sortid": 0, "norom": "false", "orderby": 0,
     }).encode("ascii")
     request = Request(API, data=form, headers={
@@ -137,25 +139,27 @@ def save_catalog(path, catalog):
             pending.unlink(missing_ok=True)
 
 
-def scan(args):
+def scan(args, *, console_type="update"):
     games = {}
-    for page in range(args.pages):
+    page = 0
+    while args.pages is None or page < args.pages:
         if page:
             time.sleep(0.5)
         offset = page * PAGE_SIZE
-        rows, total = fetch_page(offset)
+        rows, total = fetch_page(offset, console_type)
         for row in rows:
             game = normalize(row)
             games.setdefault(game["id"], game)
+        page += 1
         if offset + len(rows) >= total:
             break
     catalog = {
-        "source": UPDATE_PAGE,
+        "source": UPDATE_PAGE if console_type == "update" else SITE,
         "scanned_at": datetime.now(SGT).isoformat(timespec="seconds"),
         "games": list(games.values()),
     }
     save_catalog(args.catalog, catalog)
-    print(f"已抓取 {page + 1} 页、{len(games)} 条更新记录。清单：{args.catalog}")
+    print(f"已抓取 {page} 页、{len(games)} 条更新记录。清单：{args.catalog}")
 
 
 def allowed_extensions(game):
@@ -682,7 +686,8 @@ def replacement_zip_name(target, extension):
     return f"{target.stem}.{extension}"
 
 
-def save_update(source, target, asset, hashes, max_bytes):
+@contextmanager
+def stage_update(source, target, asset, hashes, max_bytes):
     with tempfile.NamedTemporaryFile(dir=target.parent, suffix=".part", delete=False) as temporary:
         staged = Path(temporary.name)
         try:
@@ -698,24 +703,30 @@ def save_update(source, target, asset, hashes, max_bytes):
             temporary.flush()
             os.fsync(temporary.fileno())
             temporary.close()
-
-            key = hashlib.sha256(target.name.casefold().encode()).hexdigest()[:16]
-            lock = target.with_name(f".emugif-{key}.lock")
-            handle = lock.open("xb")
-            try:
-                if target.is_symlink() or (target.exists() and not target.is_file()):
-                    raise ValueError(f"目标路径在写入前发生变化：{target}")
-                if target.is_file() and same_rom(target, asset.extension, hashes):
-                    print(f"[已是相同内容] {target}")
-                    return
-                staged.replace(target)
-            finally:
-                handle.close()
-                lock.unlink()
-            print(f"[已更新] {target}")
+            yield staged
         finally:
             temporary.close()
             staged.unlink(missing_ok=True)
+
+
+def commit_update(staged, target, asset, hashes, *, existing_only=False):
+    key = hashlib.sha256(target.name.casefold().encode()).hexdigest()[:16]
+    with update_lock(target.parent, f".emugif-{key}.lock"):
+        if target.is_symlink() or (target.exists() and not target.is_file()):
+            raise ValueError(f"目标路径在写入前发生变化：{target}")
+        if existing_only and not target.is_file():
+            raise ValueError(f"卡上的目标 ROM 已不存在：{target}")
+        if target.is_file() and same_rom(target, asset.extension, hashes):
+            print(f"[已是相同内容] {target}")
+            return False
+        staged.replace(target)
+        print(f"[已更新] {target}")
+        return True
+
+
+def save_update(source, target, asset, hashes, max_bytes):
+    with stage_update(source, target, asset, hashes, max_bytes) as staged:
+        commit_update(staged, target, asset, hashes)
 
 
 def update_json(args):

@@ -9,7 +9,7 @@ from copy import copy
 from http.client import HTTPException
 from pathlib import Path, PureWindowsPath
 
-from Tools.TFUpdater import collection
+from Tools.TFUpdater import collection, folder_update
 from Tools.TFUpdater.emugif import rom_sync
 
 
@@ -261,6 +261,15 @@ def main(argv=None):
     updater.add_argument("--scrape", action="store_true", help="通过 ScreenScraper 补齐媒体")
     rom_sync.add_rom_options(updater)
 
+    folder = commands.add_parser("update-folder", help="预览或批量替换指定 TF 卡机种目录中已有的 ROM")
+    folder.add_argument("target", type=Path, help="ROM 根目录下的机种目录名或绝对路径")
+    folder.add_argument("--from-dir", dest="directory", type=Path, help="包含下载好的 ROM 或 ZIP 的目录")
+    folder.add_argument("--apply", action="store_true", help="实际覆盖，默认预览")
+    folder.add_argument("--refresh", action="store_true", help="先刷新该机种的 EmuGIF 清单")
+    folder.add_argument("--pages", type=rom_sync.above_zero, help="限制清单刷新页数，默认读取整个机种")
+    folder.add_argument("--aria2", default="aria2c", help="下载已授权百度网盘文件时使用的 aria2c")
+    rom_sync.add_rom_options(folder)
+
     scraper = commands.add_parser("scrape", help="为卡上指定 ROM 补媒体")
     scraper.add_argument("platform", choices=rom_sync.PLATFORMS, help="EmuGIF 机种代码")
     scraper.add_argument("rom_path", help="ROM 在机种目录中的相对路径")
@@ -287,6 +296,9 @@ def main(argv=None):
                 client = open_scraper(args, settings)
         if args.command == "update":
             return update_card(args, settings, client)
+        if args.command == "update-folder":
+            db_root = setting_path(args, settings, "jsondb_dir", rom_sync.PROJECT_ROOT / "jsondb")
+            return folder_update.update_folder(args, settings, rom_root(args, settings), db_root)
         if args.command == "scrape":
             args.roms_root = rom_root(args, settings)
             with card_lock_if_apply(args):
