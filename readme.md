@@ -1,18 +1,33 @@
 # Pegasus2JSONXML
 
-Pegasus2JSONXML 是一个面向复古掌机 / Android 前端的 **ROM 元数据治理与配置分发工具链**。
+Pegasus2JSONXML 用于维护复古掌机和 Android 前端的 ROM 库。项目以本地 `jsondb` 为中心，支持在 Pegasus、TF 卡和其他前端之间转换游戏列表、启动配置和媒体，也能导入新 ROM 或替换卡上的指定版本。
 
-它的核心目标不是只把 `metadata.pegasus.txt` 转成 JSON，而是把 Pegasus、RetroArch Android、TF 卡目录、media 资源、core override、ignore-files 等分散配置统一收敛到一个可批量处理的 `jsondb` 中间库，再根据需要导出回 Pegasus，后续也可以继续扩展到 Daijisho、RetroArch playlist、ES-DE、LaunchBox 等前端。
+## 功能一览
 
----
+| 任务 | 入口 | 当前支持 |
+| --- | --- | --- |
+| 把卡上的 Pegasus 列表导入 JSONDB | `get_meta_from_tf.ps1`、`main.py` | 从 TF 卡同步到 `Resource`，生成 JSON、规范化 RetroArch core alias，并按实际媒体修正资源路径 |
+| 导出或写回前端配置 | `main.py`、`write_metadata_to_tf.py` | Pegasus 配置、Daijisho XML 和封面、ES-DE 列表和媒体、RetroArch 单游戏 override |
+| 导入新游戏和补媒体 | `tf_updater.py update`、`scrape` | 按 EmuGIF 清单下载 HTTPS 直链或识别已下载的 ROM，登记 Pegasus 和 JSONDB，可通过 ScreenScraper 补媒体 |
+| 替换现有条目的 ROM | `tf_updater.py update-json` | SFC、GBA、PS1、PS2。按 JSONDB 的游戏条目和原路径写回 |
+| 检查和维护本地库 | `scan_ignore_files.py`、`scan_missing_media.py`、`set_core_override.py`、`Tools/PS2Rename/` | 检查误入忽略列表的游戏和缺失媒体，修改 core，辅助 PS2 ROM 和媒体重命名 |
 
 ## TF 卡游戏更新器
 
 `tf_updater.py` 把 [emugif-rom-sync](https://github.com/Splaser/emugif-rom-sync) 的 ROM 更新和 [scraper-lite](https://github.com/Splaser/scraper-lite) 的 ScreenScraper 媒体下载接到现有的 Pegasus 和 JSONDB。需要 Python 3.10 或更新版本。ROM 和列表操作使用标准库，刮削另需 `py -3 -m pip install requests`。
 
+### TF 卡检查和修复
+
+在 PowerShell 中指定实际盘符。默认执行只读检查。修复前请关闭正在使用该盘的程序，再从管理员 PowerShell 执行带 `-Repair` 的命令。脚本会打印文件系统检查结果和盘的脏位状态。 [Windows CHKDSK 文档](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/chkdsk)
+
+```powershell
+.\check_tf_card.ps1 -DriveLetter F
+.\check_tf_card.ps1 -DriveLetter F -Repair
+```
+
 ### 配置
 
-将 `tf_updater.example.json` 复制为 `tf_updater.json`，把 `roms_root` 改为卡上 `roms` 的路径。相对路径以配置文件的位置为准，盘符变动也可在子命令后加 `--roms-root 'G:\roms'`。卡上的机种目录需已存在。默认映射包括 `nes → FC`、`snes → SFC`、`ps → PS1`，可用 `--folder ps=psx` 覆盖。
+将 `tf_updater.example.json` 复制为 `tf_updater.json`，把 `roms_root` 改为卡上 `roms` 的路径，`jsondb_dir` 指向本地 JSONDB，`backup_dir` 指向新增条目时保存旧 Pegasus 配置的位置。相对路径以配置文件的位置为准，盘符变动也可在子命令后加 `--roms-root 'G:\roms'`。卡上的机种目录需已存在。默认映射包括 `nes → FC`、`snes → SFC`、`ps → PS1`，可用 `--folder ps=psx` 覆盖这个机种的目录名。
 
 刮削可在本地配置里加 `"screenscraper_config": "../scraper-lite/config.json"`，用原有的四项 ScreenScraper 凭据。也可在本地配置或环境变量设置 `SS_USER`、`SS_PASSWORD`、`SS_DEV_ID`、`SS_DEV_PASSWORD`。本地配置和清单由 Git 忽略。
 
@@ -35,20 +50,30 @@ py -3 .\tf_updater.py update --id 19016 --from-file 'D:\Downloads\game.sfc' --ap
 py -3 .\tf_updater.py scrape gba 'Tetris Worlds (USA).zip' --search 'Tetris Worlds' --apply
 ```
 
-`update` 默认预览，加 `--apply` 后才写卡。`--refresh` 会保存本地清单。自动直链下载按单文件的大小和 SHA-1 或 CRC32 校验，网盘和论坛链接会在预览中列出。PS1 和 PS2 的多盘发布可用 `--from-dir` 导入清单中有校验值的各盘，收齐后按清单顺序登记为一个游戏。新 ROM 以 EmuGIF 条目 ID 和内容指纹区分版本。更新器会备份并追加卡上的 Pegasus 条目，同时更新本地 JSONDB。卡上缺少 Pegasus 清单时会尝试沿用 JSONDB 的平台启动配置。以后若要从 `Resource` 重建 JSONDB，先把卡上更新后的清单同步回 `Resource`，避免丢掉本次新增条目。
+`update` 默认预览，加 `--apply` 后才写卡。`--refresh` 会保存本地清单。自动直链下载会按发布记录校验单文件 ROM，网盘和论坛链接会在预览中列出。PS1 和 PS2 的多盘发布可用 `--from-dir` 导入清单中有校验值的各盘，收齐后按清单顺序登记为一个游戏。新 ROM 以 EmuGIF 条目 ID 和内容指纹区分版本。要沿用卡上已有的 ROM 路径，请使用下文的 `update-json`。
+
+登记新游戏时，更新器会备份旧的 Pegasus 配置、追加游戏条目，并更新本地 JSONDB。卡上缺少 Pegasus 清单时会尝试沿用 JSONDB 的平台启动配置。以后若要从 `Resource` 重建 JSONDB，先把卡上更新后的清单同步回 `Resource`，避免丢掉本次新增条目。
 
 `--scrape` 会把封面、Logo、截图和视频补到 `media/<ROM 文件名去掉扩展名>/`，保留已有媒体。优先使用 EmuGIF 提供的原名或清单里已有的刮削名，按名称查找时要求同机种且只有一个同名结果。匹配不到时，可在 `tf_updater.json` 的 `screenscraper_games` 里按 EmuGIF ID 指定，例如 `"19016": {"search": "ScreenScraper 上的原名"}`，或填写 `{"id": 1234}` 使用 ScreenScraper 游戏 ID。修改后重跑同一条命令即可给已导入的 ROM 补媒体。此目录和文件命名由 Pegasus 自动识别。 [Pegasus 媒体目录说明](https://pegasus-frontend.org/docs/user-guide/meta-assets/)
 
 ### 替换卡上已有游戏的 ROM
 
+`scan --pages 3` 会重建本地近期更新清单。较早的发布可以扩大抓取页数，或在子命令前加 `--catalog 'D:\Downloads\ps1-catalog.json'` 使用已有清单。
+
 ```powershell
+# 清单不存在或需要刷新时执行
+py -3 .\tf_updater.py scan --pages 3
+
+# 将示例 ID、游戏名和下载路径换成实际值。确认预览后再加 --apply
 py -3 .\tf_updater.py update-json sfc 'JSONDB 里的游戏名' 'D:\Downloads\新版.sfc' --emugif-id 19016
-py -3 .\tf_updater.py update-json sfc 'JSONDB 里的游戏名' 'D:\Downloads\新版.sfc' --emugif-id 19016 --apply --scrape
+py -3 .\tf_updater.py update-json sfc 'JSONDB 里的游戏名' 'D:\Downloads\新版.sfc' --emugif-id 19016 --apply
 ```
 
-`update-json` 支持 SFC、PS1、PS2 和 GBA。可以用 JSONDB 的游戏 ID 代替游戏名，多盘游戏用 `--rom-path` 指定要替换的一盘。脚本先校验并完整写入临时文件，再替换原 ROM，不保留 ROM 备份。SFC 和 GBA 的 ZIP 目标维持原扩展名。媒体可用 `--search` 或 `--screen-id` 指定原版游戏，刮削会把已找到的媒体路径写回本地 JSONDB。百度网盘的 `probe-baidu`、`download-baidu` 和原来的 `scan`、`sync`、`import`、`import-dir` 也可从 `tf_updater.py --help` 查看。
+`update-json` 每次处理 JSONDB 中的一个 ROM 路径。可以用条目 ID 代替游戏名，多盘游戏用 `--rom-path` 传入 JSONDB 里的准确相对路径，每张盘分别执行。脚本先校验来源并完整写入临时文件，再原位替换 ROM。SFC 和 GBA 卡上的 ZIP 保留原文件名及 `.zip` 扩展名。换版后刷新本地 JSONDB 的文件大小和哈希，Pegasus 仍使用原来的启动路径。此流程不生成 ROM `.bak`。
 
-更新器会跳过名为 `hack` 或以 ` hack` 结尾的目录（忽略大小写）。多盘游戏的媒体放在 JSONDB 和 Pegasus 共用的游戏媒体目录。换版后会刷新所选 ROM 在本地 JSONDB 的大小和哈希。
+带 `--emugif-id` 时按清单校验文件大小和校验值。若清单的 CHD SHA-1 来自文件头，校验时还要求整文件 CRC32 匹配。更新器会跳过名为 `hack` 或以 ` hack` 结尾的目录（忽略大小写）。如果同一个普通机种目录内还有改版或自行修改过的 ROM，应通过准确的游戏 ID 选定要更新的条目。
+
+按需加 `--scrape` 补媒体，也可用 `--search` 或 `--screen-id` 指定对应的原版游戏。刮削会把已找到的媒体路径写回本地 JSONDB。多盘游戏的媒体放在游戏共用的媒体目录。
 
 PS2 下载的是 DVD ISO 或含 DVD ISO 的 ZIP、卡上目标是 CHD 时，请使用支持 `createdvd` 的 chdman。可以用 `chdman help createdvd` 检查是否列出该命令的选项。0.289 已验证，0.251 缺少此命令。ZIP 内有多个 ISO 时，可以用 `--emugif-id` 按校验值选中对应光盘，仍有多个候选时需单独提供所选 ISO。
 
@@ -58,12 +83,24 @@ py -3 .\tf_updater.py update-json ps2 'JSONDB 里的游戏名' 'D:\Downloads\新
 
 移除 `--apply` 可先预览路径。已确认发布版本且清单缺校验值时可用 `--unverified`。清单有 ISO 或 CHD 的校验记录时，用 `--emugif-id` 加条目 ID 校验。转换时会保留下载的源 ISO，并检查生成的 CHD 完整性及解压后的数据 SHA-1，再执行原路径更新。卡上的 CHD 已经包含相同且通过校验的光盘内容时会跳过转换和写卡。此选项针对 DVD ISO，CD 游戏应使用匹配的光盘轨道格式。
 
+### 百度网盘来源
+
+```powershell
+# 按 EmuGIF ID 列出分享里的候选文件，也可直接传带提取码的分享链接
+py -3 .\tf_updater.py probe-baidu --id 15493 --ext rar
+
+# 保存到自己的网盘后，用实际路径下载到本地
+py -3 .\tf_updater.py download-baidu --path '/roms/game.chd' --out-dir 'D:\Downloads\EmuGIF' --aria2 'E:\aria2\aria2c.exe'
+```
+
+`probe-baidu` 负责浏览分享目录。`download-baidu` 用 aria2 下载「我的网盘」中的已授权文件，凭据从本地环境变量 `BAIDU_ACCESS_TOKEN` 读取，交互式终端也可输入。下载后用 `update-json` 替换已有游戏，或用 `update --from-dir` 导入新游戏。
+
 ---
 
-## 当前定位
+## 元数据处理流程
 
 ```text
-Resource / 脏 metadata.pegasus.txt
+Resource / 原始 metadata.pegasus.txt
         ↓
       jsondb
         ↓
@@ -80,22 +117,13 @@ CanonicalMetadata / metadata.pegasus.txt
 TF 卡 roms/<平台>/metadata.pegasus.txt
 ```
 
-项目适合以下场景：
-
-- 已经有大量 Pegasus `metadata.pegasus.txt`。
-- ROM、media、说明、排序、改版条目已经人工维护过。
-- 想把这些配置结构化成 JSON，便于批量修改。
-- 想统一 RetroArch Android 的 core 启动方式。
-- 想避免 Daijisho / ES-DE / LaunchBox 等前端重新 scrape media。
-- 想把“脏配置包”治理成自己的标准库。
-
 ---
 
-## 主要功能
+## 元数据工具
 
 ### 1. Pegasus metadata → jsondb
 
-从 `Resource/<platform>/metadata.pegasus.txt` 批量导出结构化 JSON：
+如果 TF 卡上的 Pegasus 配置是最新的，先用 `.\get_meta_from_tf.ps1` 把它复制到 `Resource`。脚本当前读取 `F:\roms` 并覆盖对应的本地配置，换盘符时需要调整脚本内的 `$srcRoot`。再用 `main.py` 从 `Resource/<platform>/metadata.pegasus.txt` 导入 JSONDB。
 
 ```powershell
 python .\main.py
@@ -416,6 +444,18 @@ python .\pegasus_alias_rewrite.py --dry-run
 python .\pegasus_alias_rewrite.py
 ```
 
+### 检查缺失媒体和修改 core
+
+```powershell
+# 按 TF 卡实际媒体目录检查封面、Logo 和视频
+py -3 .\scan_missing_media.py --platform ps1 --resource-root 'F:\roms'
+
+# 预览单游戏 core override，可用 --game 或 --id 代替 --file
+py -3 .\set_core_override.py --platform ps1 --file '洛克人X5.chd' --core swanstation
+```
+
+`set_core_override.py` 支持平台级默认 core、单游戏 override 和清除单游戏 override。确认预览后用 `--apply` 写入 JSONDB。PS2 的 Redump 名称映射、CHD 和媒体目录重命名见 [PS2 重命名工具](Tools/PS2Rename/README.md)。
+
 ---
 
 ## 常用检查命令
@@ -478,13 +518,14 @@ PEGASUS2JSONXML/
 │   ├── export_to_json.py         # Pegasus metadata -> jsondb
 │   ├── json_to_metadata.py       # jsondb -> CanonicalMetadata
 │   ├── metadata_writer.py        # metadata 写回规则
+│   ├── TFUpdater/                # EmuGIF、百度网盘、CHD、Pegasus 登记与刮削
 │   ├── PS2Rename/                # PS2 映射/重命名工具
 │   │   ├── scripts/
 │   │   ├── data/              # 本地映射，Git 忽略
 │   │   └── docs/              # 本地说明，Git 忽略
 │   └── ...
 │
-├── Converters/                   # 其他前端导出器，实验/扩展用
+├── Converters/                   # 其他前端导出器
 │   ├── daijisho_exporter.py
 │   ├── esde_exporter.py
 │   └── retroarch_exporter.py
@@ -493,10 +534,13 @@ PEGASUS2JSONXML/
 │   └── helpers.py
 │
 ├── main.py                       # 主 CLI
+├── get_meta_from_tf.ps1          # TF 卡 Pegasus 配置同步到 Resource
+├── tf_updater.py                 # ROM 导入、换版、网盘下载与补媒体
+├── tf_updater.example.json       # ROM 根目录和本地 JSONDB 配置示例
 ├── pegasus_alias_rewrite.py      # RetroArch Android core alias 清洗
 ├── scan_ignore_files.py          # ignore-files 异常扫描/清理
 ├── write_metadata_to_tf.py       # CanonicalMetadata 写回 TF 卡
-└── README.md
+└── readme.md
 ```
 
 ---
@@ -654,51 +698,32 @@ box:
 Daijisho 平台模板 JSON 和数据库直写不属于这个导出：平台/Player 仍由 Daijisho
 自身管理，这里只处理可以稳定批量导入的文字元数据与媒体资源。
 
-### RetroArch playlist
+### RetroArch
 
-可作为备用启动列表。  
-RA 自身 media 体系是 playlist label 对 thumbnail filename，不适合作为主展示前端，但 exporter 可继续完善。
+`py -3 .\main.py all --export-ra` 将已有 `core_override` 的游戏导出为 `Export_RetroArch/<core>/<ROM 文件名>.cfg`。Playlist 和缩略图导出仍在计划中。
 
-### ES-DE / LaunchBox
+### ES-DE
 
-二者 media 体系更偏向前端自己的集中式资源库，不天然支持 Pegasus 这种 `media/<资源目录>/三件套` 随 ROM 平台目录分发的模式。  
-后续如需支持，应做 media flatten/copy adapter，而不是直接复用 Pegasus media layout。
+`py -3 .\main.py all --export-esde` 生成 `Export_ESDE/gamelists/<platform>/gamelist.xml`。导出器按 JSON 文件所在目录解析媒体相对路径，把找到的封面、Logo 和视频复制到 `Export_ESDE/downloaded_media/<platform>/`。
 
 ---
 
 ## 后续 TODO
 
-### 高优先级
+### 按目录一条命令更新 EasyWin 游戏
 
-- `set_core_override.py`
-  - 平台级 core 修改
-  - 单游戏 core override
-  - 按 `platform + file / game / id` 精确修改
-- `scan_missing_media.py`
-  - 检查缺失 boxfront/logo/video
-  - 报告默认 media 目录、嵌套 media 目录、显式 assets 是否存在
-- Daijisho exporter
-  - 后续可按需要扩展 title/screenshot 资源目录
-  - 后续研究 root 下 DB direct inject
+目标是给更新器一个 TF 卡机种目录（例如 `F:\roms\PS1`），就能预览或批量更新该目录下的 EasyWin ROM。这是要开发的功能。目前测试现有游戏换版时，仍使用上文的 `update-json`。
 
-### 中优先级
+- 从指定目录的 Pegasus 配置和本地 JSONDB 确定游戏条目、ROM 路径和盘号，无需逐个传游戏 ID。识别已有文件、缺失文件和未收录游戏，批量覆盖只处理已经有 ROM 的条目。
+- 对照 EmuGIF 清单判断可更新的版本，优先使用校验值、明确的发布版本和盘号。同名异版、无法确认的来源、Hack 目录和明确保护的自改 ROM 都应跳过并说明原因。
+- 复用现有的 HTTPS 直链、百度网盘和本地下载文件流程。收齐并验证同一版本的所有光盘后再更新多盘游戏。保留目标文件名、扩展名和 Pegasus 启动路径，按现有策略原位覆盖。
+- 默认预览，显式确认后写卡。输出已更新、已是最新版、跳过和失败的结果，便于中断后重跑。先用 SFC/GBA 的 ZIP，以及 PS1/PS2 的 CHD 和多盘条目实测。
 
-- PS2 资源命名治理
-  - 魔法数字 `.chd` -> Redump 英文名
-  - 中文展示名写回 JSON
-  - 批量重命名 CHD 与 media 目录
-- RetroArch playlist / thumbnail exporter
-- 全项目残留扫描：
-  - 旧 core path
-  - 旧 alias
-  - assets 噪音
-  - ignore-files 误伤
+### 其他计划
 
-### 低优先级
-
-- ES-DE media adapter
-- LaunchBox media adapter
-- AI 批量润色 description 的 JSONL 管线增强
+- RetroArch playlist 和缩略图导出。
+- Daijisho 的标题图和截图导出。
+- LaunchBox 媒体适配。
 
 ---
 
