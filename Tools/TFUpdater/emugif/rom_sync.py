@@ -6,6 +6,7 @@ import re
 import sys
 import tempfile
 import time
+import unicodedata
 import zipfile
 import zlib
 from collections import defaultdict
@@ -153,34 +154,42 @@ def scan(args, *, console_type="update"):
         page += 1
         if offset + len(rows) >= total:
             break
-    catalog = {
-        "source": UPDATE_PAGE if console_type == "update" else SITE,
-        "scanned_at": datetime.now(SGT).isoformat(timespec="seconds"),
-        "games": list(games.values()),
-    }
-    save_catalog(args.catalog, catalog)
-    print(f"已抓取 {page} 页、{len(games)} 条更新记录。清单：{args.catalog}")
+    with update_lock(args.catalog.parent, f".{args.catalog.name}.lock"):
+        if args.catalog.is_file():
+            for game in load_catalog(args.catalog):
+                games.setdefault(game["id"], game)
+        catalog = {
+            "source": UPDATE_PAGE if console_type == "update" else SITE,
+            "scanned_at": datetime.now(SGT).isoformat(timespec="seconds"),
+            "games": list(games.values()),
+        }
+        save_catalog(args.catalog, catalog)
+    print(f"已抓取 {page} 页，清单累计 {len(games)} 条：{args.catalog}")
 
 
 def allowed_extensions(game):
     return PLATFORMS.get(game["consoleType"], ("", ""))[1].split()
 
 
+def supported_roms(game):
+    extensions = allowed_extensions(game)
+    return [rom for rom in game["roms"] if rom["extension"] in extensions]
+
+
 def expected_rom(game):
-    roms = game["roms"]
+    roms = supported_roms(game)
     if len(roms) == 1:
         rom = roms[0]
-        if rom["extension"] in allowed_extensions(game) and rom["size"] and (rom["sha1"] or rom["crc32"]):
+        if rom["size"] and (rom["sha1"] or rom["crc32"]):
             return rom
     return None
 
 
 def directory_roms(game):
-    if game["consoleType"] in {"ps", "ps2"} and len(game["roms"]) > 1:
-        extensions = allowed_extensions(game)
-        if all(rom["extension"] in extensions and rom["size"] and (rom["sha1"] or rom["crc32"])
-               for rom in game["roms"]):
-            return game["roms"]
+    roms = supported_roms(game)
+    if game["consoleType"] in {"ps", "ps2"} and len(roms) > 1:
+        if all(rom["size"] and (rom["sha1"] or rom["crc32"]) for rom in roms):
+            return roms
     return [rom] if (rom := expected_rom(game)) else []
 
 
@@ -533,7 +542,7 @@ def import_local_rom(args, asset, candidates, *, recursive=False):
         print(f"[可导入] {asset.label} → {describe(game)}")
         return
     folder = destination_dir(args, game)
-    if existing := matches_installed(folder, rom, recursive=recursive, allow_zip=len(game["roms"]) == 1):
+    if existing := matches_installed(folder, rom, recursive=recursive, allow_zip=len(supported_roms(game)) == 1):
         print(f"[已存在] {asset.label} → {existing}")
         return game, folder, existing
     with asset.open_source() as source:
@@ -567,7 +576,7 @@ def import_directory(args, games, *, on_installed=None):
                                                   recursive=on_installed is not None)
                         if result:
                             game, folder, target = result
-                            if len(game["roms"]) > 1:
+                            if len(supported_roms(game)) > 1:
                                 multidisc[(game["consoleType"], game["id"])] = (game, folder)
                             elif on_installed is not None:
                                 on_installed(game, folder, (target,))
@@ -580,7 +589,7 @@ def import_directory(args, games, *, on_installed=None):
     for game, folder in multidisc.values():
         try:
             targets = tuple(matches_installed(folder, rom, recursive=on_installed is not None, allow_zip=False)
-                            for rom in game["roms"])
+                            for rom in directory_roms(game))
             if None in targets or len(set(targets)) != len(targets):
                 raise ValueError("光盘未收齐或无法区分，补齐各盘后重试")
             if on_installed is not None:
@@ -644,7 +653,18 @@ def json_target(args, data=None):
     return platform, game, target
 
 
-def update_specs(args, platform):
+def title_key(value):
+    value = unicodedata.normalize("NFKC", str(value or "")).casefold()
+    value = re.sub(r"\[(?:简|繁|简繁|简&繁|汉化|chs|cht)\]|\s+汉化版\s*$", "", value)
+    return "".join(character for character in value if character.isalnum())
+
+
+def same_game(game, release):
+    names = {title_key(game.get(field)) for field in ("game", "canonical_name", "x_scrapername")} - {""}
+    return bool(names.intersection(title_key(release.get(field)) for field in ("title", "orgTitle")))
+
+
+def update_specs(args, platform, game):
     if args.unverified:
         return None
     if not args.catalog.is_file():
@@ -653,9 +673,23 @@ def update_specs(args, platform):
     entry = next((game for game in games if game["id"] == args.emugif_id), None)
     if entry is None or entry["consoleType"] != platform:
         raise ValueError(f"清单中没有此机种的 EmuGIF 条目：{args.emugif_id}")
+    if not same_game(game, entry) and str(game.get("emugif_id", "")) != entry["id"]:
+        raise ValueError(f"EmuGIF 条目与目标游戏名称不一致：{entry.get('title', entry['id'])}")
     specs = [rom for rom in entry["roms"] if rom["size"] and (rom["sha1"] or rom["crc32"])]
     if not specs:
         raise ValueError("该 EmuGIF 条目没有可用的校验数据")
+    if platform in {"ps", "ps2"}:
+        discs = {str(rom.get("discId", "")) for rom in specs} - {""}
+        if len(discs) > 1:
+            paths = list(dict.fromkeys(
+                path.replace("\\", "/") for path in [game.get("file"), *game.get("roms", [])]
+                if path and PurePosixPath(path).suffix.lower().lstrip(".") in allowed_extensions(entry)
+            ))
+            selection = (args.rom_path or "").replace("\\", "/")
+            if selection not in paths or discs != {str(index) for index in range(len(paths))}:
+                raise ValueError("EmuGIF 盘号与 JSONDB 中的 ROM 路径不一致")
+            disc = str(paths.index(selection))
+            specs = [rom for rom in specs if str(rom.get("discId", "")) == disc]
     return specs
 
 
@@ -739,7 +773,7 @@ def update_json(args):
         extensions.intersection_update({suffix})
     if not extensions or (suffix == "zip" and platform not in {"snes", "gba"}):
         raise ValueError(f"此机种不支持该 JSON 目标格式：{target.name}")
-    specs = update_specs(args, platform)
+    specs = update_specs(args, platform, game)
     max_bytes = args.max_mib * BUFFER_SIZE
     with local_roms(args.file, extensions) as assets:
         matches = []

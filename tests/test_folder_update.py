@@ -79,10 +79,13 @@ class FolderUpdateTest(unittest.TestCase):
         (self.target / "old hack" / "Modified.gba").write_bytes(b"custom hack")
         (self.target / "Unlisted.gba").write_bytes(b"unlisted")
         (self.incoming / "New.gba").write_bytes(new)
+        (self.incoming / "broken.zip").write_bytes(b"invalid archive")
         rom_sync.save_catalog(self.catalog, {"games": [
             self.release("Game", 1, "gba", "gba", [old], published=10),
             self.release("Game", 2, "gba", "gba", [new], published=20),
             self.release("Game", 3, "gba", "gba", [b"different branch"], published=30, author="Another team"),
+            self.release("Game", 4, "gba", "gba", [b"newer remote"], published=40,
+                         link="https://example.invalid/game.gba"),
         ]})
 
         before = library.read_bytes()
@@ -101,7 +104,7 @@ class FolderUpdateTest(unittest.TestCase):
         self.assertEqual((self.target / "FireRed.gba").read_bytes(), b"custom")
         self.assertEqual((self.target / "old hack" / "Modified.gba").read_bytes(), b"custom hack")
         self.assertFalse(list(self.target.glob("*.bak")))
-        self.assertIn("[已匹配] Game [EmuGIF 2]", self.command("--apply"))
+        self.assertIn("[已匹配] Game [EmuGIF 2]", self.command("--from-dir", str(self.incoming), "--apply"))
         updated, *_ = json.loads(self.db.read_text(encoding="utf-8"))["games"]
         self.assertEqual(updated["rom_hashes"][0]["sha256_full"], hashlib.sha256(library.read_bytes()).hexdigest())
 
@@ -147,6 +150,8 @@ class FolderUpdateTest(unittest.TestCase):
         with (patch.object(rom_sync, "download", side_effect=lambda _, path, limit: path.write_bytes(b"direct")) as get,
               patch.object(folder_update, "download_baidu", side_effect=cloud) as cloud_get):
             self.command()
+            self.assertIn("[缺少来源] Direct", self.command("--from-dir", str(self.incoming)))
+            self.command("--from-dir", str(self.incoming), "--apply", expected=1)
             get.assert_not_called()
             cloud_get.assert_not_called()
             self.command("--apply")

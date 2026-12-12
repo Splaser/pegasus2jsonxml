@@ -78,12 +78,7 @@ def verified_asset(paths, spec):
     yield None
 
 
-def is_installed(target, spec):
-    with verified_asset((target,), spec) as match:
-        return match is not None
-
-
-def installed_editions(target, specs):
+def installed_editions(target, specs, chdman=None):
     sizes = {(spec["extension"], spec["size"]) for spec in specs}
     checked = defaultdict(list)
     with rom_sync.local_roms(target, {extension for extension, _ in sizes}) as assets:
@@ -91,12 +86,21 @@ def installed_editions(target, specs):
             if (asset.extension, asset.size) in sizes:
                 with asset.open_source() as source:
                     checked[(asset.extension, asset.size)].append(rom_sync.read_hashes(source, asset.size))
-    return {id(spec) for spec in specs if sum(
+    matches = {id(spec) for spec in specs if sum(
         rom_sync.verified(hashes, spec) for hashes in checked[(spec["extension"], spec["size"])]
     ) == 1}
+    if chdman and not matches and target.suffix.lower() == ".chd" and specs:
+        from .chd import run_chdman
+
+        with target.open("rb") as stream:
+            digest = rom_sync.chd_header_sha1(stream.read(124))
+        if digest and (possible := {id(spec) for spec in specs if spec["sha1"] == digest}):
+            run_chdman(chdman, "verify", "-i", target)
+            matches = possible
+    return matches
 
 
-def choose_release(releases, targets, platform, rule):
+def choose_release(releases, targets, platform, rule, *, local, chdman):
     if rule:
         matches = [release for release in releases if release["id"] == str(rule["emugif_id"])]
         if len(matches) != 1:
@@ -110,7 +114,7 @@ def choose_release(releases, targets, platform, rule):
     editions = [(release, specs) for release in releases
                 if (specs := edition_specs(release, len(targets), explicit=False))
                 and all(fits(target, spec, platform) for target, spec in zip(targets, specs))]
-    installed = [installed_editions(target, [specs[index] for _, specs in editions])
+    installed = [installed_editions(target, [specs[index] for _, specs in editions], chdman)
                  for index, target in enumerate(targets)]
     if not all(installed):
         raise ValueError("卡上版本无法用清单校验确认，请配置 EmuGIF ID")
@@ -129,6 +133,12 @@ def choose_release(releases, targets, platform, rule):
         return release, specs
     same_branch = [(other, details) for other, details in editions
                    if other.get("publishTime", 0) >= published and release_key(other) == key]
+    if local is not None:
+        same_branch = [(other, details) for other, details in same_branch
+                       if all(id(spec) in recognized or local.get(id(spec))
+                              for spec, recognized in zip(details, installed))]
+        if not same_branch:
+            return release, specs
     latest = max(other["publishTime"] for other, _ in same_branch)
     matches = [item for item in same_branch if item[0]["publishTime"] == latest]
     if len(matches) != 1:
@@ -219,9 +229,11 @@ def stage_disc(stack, target, spec, release, local, remote, args, work):
                 pending = stack.enter_context(rom_sync.stage_update(source, target, asset, hashes, limit))
             return pending, target, asset, hashes
 
-    staged = stage(local)
+    staged = stage(local.get(id(spec), ())) if local is not None else None
     if staged:
         return staged
+    if local is not None:
+        raise ValueError(f"本地缺少经过校验的来源文件：{target.name}")
     if remote:
         try:
             download_baidu(SimpleNamespace(path=remote, fs_id=None, out_dir=work, aria2=args.aria2))
@@ -257,13 +269,15 @@ def update_game(args, db, folder, platform, releases, local, rule, game, rels, r
         paths = {collection.path_key(path): path for path in rels}
         rels = [paths[collection.path_key(path)] for path in selected]
     targets = target_paths(args, db, folder, game, rels)
-    release, specs = choose_release(releases, targets, platform, rule)
+    if not rule:
+        releases = [release for release in releases if rom_sync.same_game(game, release)]
+    release, specs = choose_release(releases, targets, platform, rule, local=local, chdman=args.chdman)
     result.release = release["id"]
     remote = rule.get("baidu_paths", [None] * len(targets))
     if len(remote) != len(targets):
         raise ValueError("baidu_paths 数量应与 ROM 数量相同")
     pending = [(target, spec, path) for target, spec, path in zip(targets, specs, remote)
-               if not is_installed(target, spec)]
+               if not installed_editions(target, [spec], args.chdman)]
     if not pending:
         result.status = "已匹配"
         if args.apply:
@@ -274,10 +288,10 @@ def update_game(args, db, folder, platform, releases, local, rule, game, rels, r
         result.status = "可更新"
         sources = []
         for target, spec, remote_path in pending:
-            with verified_asset(local, spec) as match:
-                note = "本地已校验" if match else "待下载" if (
-                    remote_path or any(rom_sync.direct_links(release, spec))
-                ) else "缺少来源"
+            if local is not None:
+                note = "本地已校验" if local.get(id(spec)) else "缺少来源"
+            else:
+                note = "待下载" if remote_path or any(rom_sync.direct_links(release, spec)) else "缺少来源"
             if note == "缺少来源":
                 result.status = "缺少来源"
             sources.append(f"{target.relative_to(folder).as_posix()}（{note}）")
@@ -296,6 +310,37 @@ def update_game(args, db, folder, platform, releases, local, rule, game, rels, r
     result.status = "已更新"
 
 
+def index_local(directory, releases, maximum):
+    specs = defaultdict(list)
+    for release in releases:
+        for spec in release["roms"]:
+            if (spec["extension"] in rom_sync.allowed_extensions(release)
+                    and 0 < spec["size"] <= maximum and (spec["sha1"] or spec["crc32"])):
+                specs[spec["extension"], spec["size"]].append(spec)
+    extensions = {extension for extension, _ in specs}
+    found = defaultdict(list)
+    for path in sorted(rom_sync.installed_paths(directory, recursive=True)):
+        if path.is_symlink() or not path.is_file() or path.suffix.lower().lstrip(".") not in extensions | {"zip"}:
+            continue
+        try:
+            counts = Counter()
+            with rom_sync.local_roms(path, extensions) as assets:
+                for asset in assets:
+                    candidates = specs.get((asset.extension, asset.size))
+                    if not candidates:
+                        continue
+                    with asset.open_source() as source:
+                        hashes = rom_sync.read_hashes(source, asset.size)
+                    counts.update(id(spec) for spec in candidates if rom_sync.verified(hashes, spec))
+            for key, count in counts.items():
+                if count == 1:
+                    found[key].append(path)
+        except FILE_ERRORS as error:
+            print(f"[跳过来源] {path.name}：{error}", file=sys.stderr)
+    print(f"本地下载目录匹配 {len({path for paths in found.values() for path in paths})} 个文件。")
+    return found
+
+
 def update_folder(args, settings, root, db_root):
     args.roms_root = root.resolve()
     folder, platform, db_path = resolve_collection(args, args.roms_root, db_root)
@@ -303,8 +348,6 @@ def update_folder(args, settings, root, db_root):
     if args.directory is not None and not args.directory.is_dir():
         raise ValueError(f"找不到下载目录：{args.directory}")
     extensions = {"." + ext for ext in rom_sync.PLATFORMS[platform][1].split()} | {".zip"}
-    local = sorted(path for path in rom_sync.installed_paths(args.directory, recursive=True)
-                   if path.suffix.lower() in extensions) if args.directory else ()
     if args.catalog == rom_sync.CATALOG:
         platform_catalog = args.catalog.with_stem(f"{args.catalog.stem}_{platform}")
         if args.refresh or platform_catalog.is_file():
@@ -313,6 +356,7 @@ def update_folder(args, settings, root, db_root):
         rom_sync.scan(args, console_type=platform)
     releases = [game for game in rom_sync.load_catalog(args.catalog)
                 if game["consoleType"] == platform and not HACK_TITLE.search(game["title"])]
+    local = index_local(args.directory, releases, args.max_mib * rom_sync.BUFFER_SIZE) if args.directory else None
     results = []
     with ExitStack() as locks:
         locks.enter_context(rom_sync.update_lock(args.roms_root) if args.apply else nullcontext())

@@ -263,11 +263,12 @@ def main(argv=None):
 
     folder = commands.add_parser("update-folder", help="预览或批量替换指定 TF 卡机种目录中已有的 ROM")
     folder.add_argument("target", type=Path, help="ROM 根目录下的机种目录名或绝对路径")
-    folder.add_argument("--from-dir", dest="directory", type=Path, help="包含下载好的 ROM 或 ZIP 的目录")
+    folder.add_argument("--from-dir", dest="directory", type=Path, help="只使用该本地目录中的 ROM 或 ZIP")
     folder.add_argument("--apply", action="store_true", help="实际覆盖，默认预览")
     folder.add_argument("--refresh", action="store_true", help="先刷新该机种的 EmuGIF 清单")
     folder.add_argument("--pages", type=rom_sync.above_zero, help="限制清单刷新页数，默认读取整个机种")
     folder.add_argument("--aria2", default="aria2c", help="下载已授权百度网盘文件时使用的 aria2c")
+    folder.add_argument("--chdman", type=Path, metavar="EXE", help="验证卡上重新压缩过的 CHD 以识别当前版本")
     rom_sync.add_rom_options(folder)
 
     scraper = commands.add_parser("scrape", help="为卡上指定 ROM 补媒体")
@@ -303,7 +304,7 @@ def main(argv=None):
             args.roms_root = rom_root(args, settings)
             with card_lock_if_apply(args):
                 return scrape_rom(args, settings, client)
-        if args.command == "update-json" and (args.scrape or args.chdman is not None):
+        if args.command == "update-json":
             return replace_and_scrape(args, settings, client)
         return rom_sync.run(args)
     except WORK_ERRORS as error:

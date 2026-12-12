@@ -54,7 +54,8 @@ def prepare_dvd_update(args, platform, target):
     if not re.search(r"\bcreatedvd\s+\[options\]", run_chdman(args.chdman, "help", "createdvd")):
         raise ValueError(f"此版本的 chdman 不支持 createdvd，请指定支持该命令的版本：{args.chdman}")
     maximum = args.max_mib * rom_sync.BUFFER_SIZE
-    specs = rom_sync.update_specs(args, platform)
+    _, game, _ = rom_sync.json_target(args)
+    specs = rom_sync.update_specs(args, platform, game)
     with rom_sync.local_roms(source, {"iso"}) as assets:
         verified = []
         candidates = []

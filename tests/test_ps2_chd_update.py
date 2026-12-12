@@ -30,7 +30,7 @@ class Ps2ChdUpdateTest(unittest.TestCase):
             {"id": "ps2_test", "game": "Game", "file": self.target.name, "roms": [self.target.name]},
         ]}), encoding="utf-8")
         catalog = root / "catalog.json"
-        catalog.write_text(json.dumps({"games": [{"id": "42", "consoleType": "ps2", "roms": [{
+        catalog.write_text(json.dumps({"games": [{"id": "42", "consoleType": "ps2", "title": "Game", "roms": [{
             "extension": "iso", "size": len(self.iso), "sha1": hashlib.sha1(self.iso).hexdigest(), "crc32": "",
         }]}]}), encoding="utf-8")
         self.command = ["--config", str(config), "--catalog", str(catalog), "update-json", str(self.db),

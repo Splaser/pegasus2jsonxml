@@ -59,7 +59,7 @@ py -3 .\tf_updater.py scrape gba 'Tetris Worlds (USA).zip' --search 'Tetris Worl
 
 ### 替换卡上已有游戏的 ROM
 
-`scan --pages 3` 会重建本地近期更新清单。较早的发布可以扩大抓取页数，或在子命令前加 `--catalog 'D:\Downloads\ps1-catalog.json'` 使用已有清单。
+`scan --pages 3` 会抓取近期发布，按 EmuGIF ID 更新本地清单并保留已收录的旧条目。较早的发布可以扩大抓取页数，或在子命令前加 `--catalog 'D:\Downloads\ps1-catalog.json'` 使用已有清单。
 
 ```powershell
 # 清单不存在或需要刷新时执行
@@ -102,13 +102,14 @@ py -3 .\tf_updater.py download-baidu --path '/roms/game.chd' --out-dir 'D:\Downl
 # 刷新 PS1 的 EmuGIF 清单并预览
 py -3 .\tf_updater.py update-folder 'F:\roms\PS1' --refresh
 
-# 实际覆盖。也可加 --from-dir 指定本地的 ROM 或 ZIP 下载目录
-py -3 .\tf_updater.py update-folder 'F:\roms\PS1' --apply
+# 从手动下载的目录识别 ROM 或 ZIP，先预览再覆盖
+py -3 .\tf_updater.py update-folder 'F:\roms\PS1' --refresh --from-dir 'E:\Downloads'
+py -3 .\tf_updater.py update-folder 'F:\roms\PS1' --from-dir 'E:\Downloads' --apply
 ```
 
-目录可以写成 `PS1` 或 TF 卡上的绝对路径。用 `--refresh` 会抓取该机种的全部清单并保存到本地，再执行预览或写卡。需要限制刷新范围时加 `--pages`。本地下载、HTTPS 直链和「我的网盘」已授权路径都可作为来源。只给出百度分享页的条目，可先用 `probe-baidu` 找文件并保存到自己的网盘。
+目录可以写成 `PS1` 或 TF 卡上的绝对路径。用 `--refresh` 会抓取该机种的全部清单并更新本地缓存，再执行预览或写卡。需要限制刷新范围时加 `--pages`。`--from-dir` 递归扫描本地下载目录，校验匹配的文件后，只在本地已备齐的同分支版本中选择新版。省略 `--from-dir` 时，可使用 EmuGIF 的 HTTPS 直链或「我的网盘」已授权路径。
 
-批量更新会同时检查 Pegasus 和 JSONDB 文件路径。自动选版要求先用校验值认出卡上的版本，再按同名、语言、汉化发布者和发布日期选同一分支的新版。对于手工重压的 CHD、清单缺少发布信息的条目，或要指定某个分支时，可在本地 `tf_updater.json` 添加 `folder_updates`（与 `roms_root` 同级）。
+批量更新会同时检查 Pegasus 和 JSONDB 文件路径。自动选版要求先用校验值认出卡上的版本，再按同名、语言、汉化发布者和发布日期选同一分支的新版。卡上的 CHD 如果重新压缩过，可以添加 `--chdman 'E:\retro\chdman\chdman.exe'`，用通过完整性验证的光盘 SHA-1 识别当前版本。卡上版本无法识别、清单缺少发布信息或需要指定分支时，可在本地 `tf_updater.json` 添加 `folder_updates`（与 `roms_root` 同级）。
 
 ```json
 {

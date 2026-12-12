@@ -226,7 +226,7 @@ class UpdateJsonTest(unittest.TestCase):
         self.args.unverified = False
         self.args.emugif_id = "7"
         site_game = rom_sync.normalize({
-            "id": "7", "title": "站点游戏名", "consoleType": "ps",
+            "id": "7", "title": "游戏", "consoleType": "ps",
             "roms": [{
                 "extension": "chd", "romSize": len(payload), "romSHA1": hashlib.sha1(payload).hexdigest(),
             }],
@@ -260,12 +260,19 @@ class UpdateJsonTest(unittest.TestCase):
         self.args.unverified = False
         self.args.emugif_id = "7"
         site_game = rom_sync.normalize({
-            "id": "7", "title": "站点游戏名", "consoleType": "ps",
+            "id": "7", "title": "游戏", "consoleType": "ps",
             "roms": [{
                 "extension": "chd", "romSize": len(payload), "romSHA1": header_sha1,
                 "romCRC": f"{zlib.crc32(payload):08x}",
             }],
         })
+        self.args.catalog.write_text(json.dumps({"games": [site_game]}), encoding="utf-8")
+
+        mismatched = {**site_game, "title": "另一款游戏"}
+        self.args.catalog.write_text(json.dumps({"games": [mismatched]}), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "目标游戏名称不一致"):
+            self.run_update()
+        self.assertEqual(target.read_bytes(), b"old CHD")
         self.args.catalog.write_text(json.dumps({"games": [site_game]}), encoding="utf-8")
 
         self.args.file.write_bytes(payload[:-1] + b"?")
