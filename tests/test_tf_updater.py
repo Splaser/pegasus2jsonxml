@@ -152,6 +152,76 @@ class CardUpdateTest(unittest.TestCase):
         self.assertEqual(record["sha256_full"], hashlib.sha256(self.rom).hexdigest())
 
     @unittest.skipUnless(importlib.util.find_spec("requests"), "requests is optional")
+    def test_dc_import_retries_media_and_verifies_playlist_and_resource(self):
+        card = self.card.parent / "DC"
+        card.mkdir()
+        metadata = card / "metadata.pegasus.txt"
+        metadata.write_text('collection: DC\nlaunch: am start -n emulator/.Activity -e ROM "{file.path}"\n',
+                            encoding="utf-8")
+        self.config.write_text(json.dumps({"roms_root": "card", "jsondb_dir": "jsondb", "backup_dir": "backup",
+                                           "resource_dir": "Resource"}), encoding="utf-8")
+        downloads = self.root / "incoming" / "edition"
+        downloads.mkdir(parents=True)
+        payloads = [b"first game disc", b"and the second game disc"]
+        records = []
+        for index, payload in enumerate(payloads):
+            (downloads / f"{2 - index}.chd").write_bytes(payload)
+            records.append({"discId": index, "extension": "chd", "romSize": len(payload),
+                            "romSHA1": hashlib.sha1(payload).hexdigest()})
+        game = rom_sync.normalize({"id": "73", "consoleType": "dc", "title": "Game", "orgTitle": "Original name",
+                                   "roms": records[::-1]})
+        rom_sync.save_catalog(self.catalog, {"games": [game]})
+        details = self.root / "details.json"
+        details.write_text(json.dumps({"73": {"game": "Localized Title", "description": "Two-disc edition."}}),
+                           encoding="utf-8")
+        flags = ["--from-dir", str(downloads.parent), "--recursive", "--id", "73", "--apply", "--scrape", "--verify",
+                 "--sync-resource", "--details", str(details)]
+
+        def add_media(platform, directory, **kwargs):
+            directory.mkdir(parents=True, exist_ok=True)
+            for filename in ("boxFront.jpg", "logo.png", "screenshot.jpg", "video.mp4"):
+                (directory / filename).write_bytes(b"downloaded media")
+
+        resource = self.root / "Resource" / "DC" / metadata.name
+        resource.parent.mkdir(parents=True)
+        resource.write_text(metadata.read_text(encoding="utf-8") + "\ngame: Other title\nfile: Other.chd\n",
+                            encoding="utf-8")
+        with patch.object(tf_updater, "open_scraper") as open_client:
+            open_client.return_value.scrape.side_effect = [RuntimeError("try again"), None, None]
+            self.run_update(*flags, expected=1)
+            open_client.return_value.scrape.side_effect = add_media
+            self.run_update(*flags)
+            written = metadata.read_bytes(), resource.read_bytes()
+            self.run_update(*flags)
+            self.assertEqual(written, (metadata.read_bytes(), resource.read_bytes()))
+
+        _, games = parse_pegasus_metadata(str(metadata), infer_assets=False)
+        entry, = games
+        self.assertEqual(entry["game"], "Localized Title")
+        self.assertEqual(entry["description"], "Two-disc edition.")
+        self.assertTrue(entry["file"].endswith(".m3u"))
+        playlist = card / entry["file"]
+        self.assertEqual(playlist.read_text(encoding="utf-8").splitlines(), entry["roms"][1:])
+        self.assertEqual([(card / name).read_bytes() for name in entry["roms"][1:]], payloads)
+        self.assertEqual(set(entry["assets"]), {"box_front", "logo", "screenshot", "video"})
+        _, records = parse_pegasus_metadata(str(resource), infer_assets=False)
+        self.assertEqual(records[-1], entry)
+        self.assertEqual(records[0]["game"], "Other title")
+
+        args = ["--config", str(self.config), "verify", "dc", "--game", "Localized Title", "--require-media"]
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+            self.assertEqual(tf_updater.main([*args, "--check-jsondb"]), 0, output.getvalue())
+            playlist.write_text("\n".join(reversed(entry["roms"][1:])), encoding="utf-8")
+            self.assertEqual(tf_updater.main(args), 1)
+            self.assertIn("M3U 盘序", output.getvalue())
+            playlist.write_text("\n".join(entry["roms"][1:]), encoding="utf-8")
+            cover = entry["assets"]["box_front"]
+            metadata.write_bytes(metadata.read_bytes().replace(cover.encode(), cover.swapcase().encode()))
+            self.assertEqual(tf_updater.main(args), 1)
+            self.assertIn("大小写不符", output.getvalue())
+
+    @unittest.skipUnless(importlib.util.find_spec("requests"), "requests is optional")
     def test_scrape_repairs_missing_explicit_media_paths_in_jsondb(self):
         from Tools.TFUpdater.scraper import service
 

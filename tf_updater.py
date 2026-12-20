@@ -9,7 +9,7 @@ from copy import copy
 from http.client import HTTPException
 from pathlib import Path, PureWindowsPath
 
-from Tools.TFUpdater import collection, folder_update
+from Tools.TFUpdater import collection, folder_update, pegasus_verify
 from Tools.TFUpdater.emugif import rom_sync
 
 
@@ -92,11 +92,12 @@ def scrape_installed(settings, scraper, folder, installs, db_path, card_games):
     db = rom_sync.read_settings(db_path)
     db_games = {key: game for game in db["games"] for key in collection.rom_keys(game)}
     changed = failed = False
+    asset_updates = {}
     for entry, targets in installs:
         target = targets[0]
         key = collection.path_key(target.relative_to(folder).as_posix())
-        game = card_games.get(key)
-        title = (game or {}).get("x_scrapername") or entry.get("orgTitle") or entry["title"]
+        game = card_games[key]
+        title = game.get("x_scrapername") or entry.get("orgTitle") or entry["title"]
         search, game_id = screen_selection(settings, entry["id"], title)
         row = db_games.get(key)
         before = (row or {}).get("assets")
@@ -106,8 +107,17 @@ def scrape_installed(settings, scraper, folder, installs, db_path, card_games):
             failed = True
             print(f"[刮削待重试] {target.name} → {error}", file=sys.stderr)
         changed |= before != (row or {}).get("assets")
+        for kind, relative in (row or {}).get("assets", {}).items():
+            try:
+                pegasus_verify.card_path(folder, relative)
+            except (OSError, ValueError):
+                continue
+            asset_updates.setdefault(game["game"], {})[kind] = relative
     if changed:
         rom_sync.save_catalog(db_path, db)
+    path = collection.metadata_path(folder)
+    original = path.read_bytes()
+    collection.write_metadata_bytes(path, original, collection.update_asset_lines(original, asset_updates))
     return failed
 
 
@@ -128,6 +138,8 @@ def update_card(args, settings, scraper):
         raise ValueError(f"找不到 ROM 根目录：{args.roms_root}")
     jsondb = setting_path(args, settings, "jsondb_dir", rom_sync.PROJECT_ROOT / "jsondb")
     backup = setting_path(args, settings, "backup_dir", rom_sync.PROJECT_ROOT / "TF_Metadata_Backup")
+    resource = setting_path(args, settings, "resource_dir", rom_sync.PROJECT_ROOT / "Resource")
+    details = collection.read_details(args.details) if args.details else {}
     installed = defaultdict(dict)
 
     def remember(entry, folder, targets):
@@ -141,19 +153,44 @@ def update_card(args, settings, scraper):
             result = rom_sync.import_directory(args, games, on_installed=remember)
         else:
             result = rom_sync.sync(args, games, on_installed=remember)
+        if args.apply and args.id:
+            completed = {entry["id"] for matches in installed.values() for entry in matches.values()}
+            if missing := set(args.id) - completed:
+                print(f"[尚未导入] EmuGIF 条目：{', '.join(sorted(missing))}", file=sys.stderr)
+                result = 1
         if installed:
             jsondb.mkdir(parents=True, exist_ok=True)
             with rom_sync.update_lock(jsondb, rom_sync.JSONDB_LOCK):
                 for folder, matches in installed.items():
                     installs = [(entry, targets) for targets, entry in matches.items()]
                     try:
-                        db_path, card_games = collection.register_roms(folder, installs, jsondb, backup)
+                        db_path, card_games = collection.register_roms(folder, installs, jsondb, backup, details=details)
                         if scraper and scrape_installed(settings, scraper, folder, installs, db_path, card_games):
                             result = 1
+                        selected = {card_games[collection.path_key(target.relative_to(folder).as_posix())]["game"]
+                                    for _, targets in installs for target in targets}
+                        if args.verify:
+                            pegasus_verify.verify_collection(folder, names=selected, require_media=args.scrape,
+                                                             db=rom_sync.read_settings(db_path))
+                        if args.sync_resource:
+                            _, records = collection.read_collection(folder)
+                            collection.sync_resource(folder, resource / folder.name,
+                                                     [game for game in records if game["game"] in selected])
                     except WORK_ERRORS as error:
                         print(f"[更新待重试] {folder} → {error}", file=sys.stderr)
                         result = 1
     return result
+
+
+def verify_card(args, settings):
+    args.roms_root = rom_root(args, settings)
+    folder = rom_sync.destination_dir(args, {"consoleType": args.platform})
+    db = None
+    if args.check_jsondb:
+        jsondb = setting_path(args, settings, "jsondb_dir", rom_sync.PROJECT_ROOT / "jsondb")
+        db = rom_sync.read_settings(collection.collection_db(jsondb, folder, args.platform))
+    pegasus_verify.verify_collection(folder, names=args.game, require_media=args.require_media, db=db)
+    return 0
 
 
 def card_lock_if_apply(args):
@@ -259,7 +296,19 @@ def main(argv=None):
     updater.add_argument("--platform", action="append", choices=rom_sync.PLATFORMS, help="机种代码，可重复")
     updater.add_argument("--id", action="append", help="EmuGIF 条目 ID，可重复")
     updater.add_argument("--scrape", action="store_true", help="通过 ScreenScraper 补齐媒体")
+    updater.add_argument("--recursive", action="store_true", help="递归扫描 --from-dir 下的下载文件")
+    updater.add_argument("--details", type=Path, help="给新条目补充说明的 JSON，按 EmuGIF ID 索引")
+    updater.add_argument("--verify", action="store_true", help="写入后校验 Pegasus、ROM 和 JSONDB")
+    updater.add_argument("--sync-resource", action="store_true", help="同步已处理条目到本地 Resource 平台清单")
     rom_sync.add_rom_options(updater)
+
+    verifier = commands.add_parser("verify", help="只读校验卡上的 Pegasus ROM、启动参数和媒体")
+    verifier.add_argument("platform", choices=rom_sync.PLATFORMS, help="EmuGIF 机种代码")
+    verifier.add_argument("--game", action="append", default=[], help="Pegasus 中的完整标题，可重复")
+    verifier.add_argument("--roms-root", type=Path, help="覆盖配置文件中的 TF 卡 ROM 根目录")
+    verifier.add_argument("--folder", type=rom_sync.platform_folder, action="append", default=[], help="机种目录映射")
+    verifier.add_argument("--require-media", action="store_true", help="要求封面和 Logo 存在")
+    verifier.add_argument("--check-jsondb", action="store_true", help="核对 JSONDB 并计算文件的 SHA-256")
 
     folder = commands.add_parser("update-folder", help="预览或批量替换指定 TF 卡机种目录中已有的 ROM")
     folder.add_argument("target", type=Path, help="ROM 根目录下的机种目录名或绝对路径")
@@ -287,6 +336,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.command == "update" and args.unverified and args.file is None:
         parser.error("--unverified 只能与 --from-file 一起使用")
+    if args.command == "update" and args.recursive and args.directory is None:
+        parser.error("--recursive 只能与 --from-dir 一起使用")
     if args.command == "update-json" and (args.search or args.screen_id) and not args.scrape:
         parser.error("--search 和 --screen-id 需搭配 --scrape 使用")
     client = None
@@ -297,6 +348,8 @@ def main(argv=None):
                 client = open_scraper(args, settings)
         if args.command == "update":
             return update_card(args, settings, client)
+        if args.command == "verify":
+            return verify_card(args, settings)
         if args.command == "update-folder":
             db_root = setting_path(args, settings, "jsondb_dir", rom_sync.PROJECT_ROOT / "jsondb")
             return folder_update.update_folder(args, settings, rom_root(args, settings), db_root)

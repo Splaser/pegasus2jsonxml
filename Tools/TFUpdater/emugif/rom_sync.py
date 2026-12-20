@@ -187,6 +187,12 @@ def expected_rom(game):
 
 def directory_roms(game):
     roms = supported_roms(game)
+    if game["consoleType"] in {"dc", "ss"} and len(roms) > 1:
+        by_disc = {str(rom["discId"]): rom for rom in roms}
+        order = [str(index) for index in range(len(roms))]
+        if set(order) == by_disc.keys() and all(rom["size"] and (rom["sha1"] or rom["crc32"]) for rom in roms):
+            return [by_disc[disc] for disc in order]
+        return []
     if game["consoleType"] in {"ps", "ps2"} and len(roms) > 1:
         if all(rom["size"] and (rom["sha1"] or rom["crc32"]) for rom in roms):
             return roms
@@ -564,7 +570,8 @@ def import_directory(args, games, *, on_installed=None):
     checked = failures = 0
     multidisc = {}
     file_errors = (OSError, ValueError, RuntimeError, zipfile.BadZipFile, zlib.error)
-    for path in sorted(args.directory.iterdir()):
+    paths = installed_paths(args.directory, recursive=getattr(args, "recursive", False))
+    for path in sorted(paths):
         if path.is_symlink() or not path.is_file():
             continue
         try:

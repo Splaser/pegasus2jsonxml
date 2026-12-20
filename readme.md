@@ -9,6 +9,7 @@ Pegasus2JSONXML 用于维护复古掌机和 Android 前端的 ROM 库。项目�
 | 把卡上的 Pegasus 列表导入 JSONDB | `get_meta_from_tf.ps1`、`main.py` | 从 TF 卡同步到 `Resource`，生成 JSON、规范化 RetroArch core alias，并按实际媒体修正资源路径 |
 | 导出或写回前端配置 | `main.py`、`write_metadata_to_tf.py` | Pegasus 配置、Daijisho XML 和封面、ES-DE 列表和媒体、RetroArch 单游戏 override |
 | 导入新游戏和补媒体 | `tf_updater.py update`、`scrape` | 按 EmuGIF 清单下载 HTTPS 直链或识别已下载的 ROM，登记 Pegasus 和 JSONDB，可通过 ScreenScraper 补媒体 |
+| 校验 TF 卡上的 Pegasus 游戏 | `tf_updater.py verify` | 只读检查启动参数、ROM 和 M3U 路径、媒体引用，也可回读并与 JSONDB 核对 |
 | 替换现有条目的 ROM | `tf_updater.py update-json` | SFC、GBA、PS1、PS2。按 JSONDB 的游戏条目和原路径写回 |
 | 批量换版一个机种目录 | `tf_updater.py update-folder` | SFC、GBA、PS1、PS2。校验卡上版本并按发布分支匹配，也支持用 JSONDB ID 指定版本 |
 | 检查和维护本地库 | `scan_ignore_files.py`、`scan_missing_media.py`、`set_core_override.py`、`Tools/PS2Rename/` | 检查误入忽略列表的游戏和缺失媒体，修改 core，辅助 PS2 ROM 和媒体重命名 |
@@ -28,7 +29,7 @@ Pegasus2JSONXML 用于维护复古掌机和 Android 前端的 ROM 库。项目�
 
 ### 配置
 
-将 `tf_updater.example.json` 复制为 `tf_updater.json`，把 `roms_root` 改为卡上 `roms` 的路径，`jsondb_dir` 指向本地 JSONDB，`backup_dir` 指向新增条目时保存旧 Pegasus 配置的位置。相对路径以配置文件的位置为准，盘符变动也可在子命令后加 `--roms-root 'G:\roms'`。卡上的机种目录需已存在。默认映射包括 `nes → FC`、`snes → SFC`、`ps → PS1`，可用 `--folder ps=psx` 覆盖这个机种的目录名。
+将 `tf_updater.example.json` 复制为 `tf_updater.json`，把 `roms_root` 改为卡上 `roms` 的路径，`jsondb_dir` 指向本地 JSONDB，`resource_dir` 指向本地 Pegasus 清单目录，`backup_dir` 指向新增条目时保存旧 Pegasus 配置的位置。相对路径以配置文件的位置为准，盘符变动也可在子命令后加 `--roms-root 'G:\roms'`。卡上的机种目录需已存在。默认映射包括 `nes → FC`、`snes → SFC`、`ps → PS1`，可用 `--folder ps=psx` 覆盖这个机种的目录名。
 
 刮削可在本地配置里加 `"screenscraper_config": "../scraper-lite/config.json"`，用原有的四项 ScreenScraper 凭据。也可在本地配置或环境变量设置 `SS_USER`、`SS_PASSWORD`、`SS_DEV_ID`、`SS_DEV_PASSWORD`。本地配置和清单由 Git 忽略。
 
@@ -41,8 +42,11 @@ py -3 .\tf_updater.py update --refresh --pages 3 --platform gba
 # 下载清单中的 HTTPS 直链并写卡，顺手补齐媒体
 py -3 .\tf_updater.py update --platform gba --apply --scrape
 
-# 网盘等手动下载的 ROM 或 ZIP，按清单里的大小和校验值识别
-py -3 .\tf_updater.py update --from-dir 'D:\Downloads\EmuGIF' --apply --scrape
+# 从已下载的 ROM 或 ZIP 目录预览。以 DC 的 EmuGIF 条目 15413 为例
+py -3 .\tf_updater.py update --from-dir 'D:\Downloads\EmuGIF' --recursive --platform dc --id 15413
+
+# 写入 ROM、JSONDB、Pegasus 配置和媒体，校验后同步本地 Resource 清单
+py -3 .\tf_updater.py update --from-dir 'D:\Downloads\EmuGIF' --recursive --platform dc --id 15413 --apply --scrape --verify --sync-resource
 
 # 指定单个条目和文件。缺少校验值时，确认过的裸 ROM 可以加 --unverified
 py -3 .\tf_updater.py update --id 19016 --from-file 'D:\Downloads\game.sfc' --apply --scrape
@@ -51,11 +55,19 @@ py -3 .\tf_updater.py update --id 19016 --from-file 'D:\Downloads\game.sfc' --ap
 py -3 .\tf_updater.py scrape gba 'Tetris Worlds (USA).zip' --search 'Tetris Worlds' --apply
 ```
 
-`update` 默认预览，加 `--apply` 后才写卡。`--refresh` 会保存本地清单。自动直链下载会按发布记录校验单文件 ROM，网盘和论坛链接会在预览中列出。PS1 和 PS2 的多盘发布可用 `--from-dir` 导入清单中有校验值的各盘，收齐后按清单顺序登记为一个游戏。新 ROM 以 EmuGIF 条目 ID 和内容指纹区分版本。要沿用卡上已有的 ROM 路径，请使用下文的 `update-json`。
+`update` 默认预览，加 `--apply` 后才写卡。`--refresh` 会保存本地清单。自动直链下载会按发布记录校验单文件 ROM，网盘和论坛链接会在预览中列出。DC、SS、PS1 和 PS2 多盘发布可用 `--from-dir` 导入清单中有校验值的各盘，收齐后登记为一个游戏。DC、SS 按 EmuGIF 盘号排序，并生成首项为启动入口的 M3U。新 ROM 以 EmuGIF 条目 ID 和内容指纹区分版本。要沿用卡上已有的 ROM 路径，请使用下文的 `update-json`。
 
-登记新游戏时，更新器会备份旧的 Pegasus 配置、追加游戏条目，并更新本地 JSONDB。卡上缺少 Pegasus 清单时会尝试沿用 JSONDB 的平台启动配置。以后若要从 `Resource` 重建 JSONDB，先把卡上更新后的清单同步回 `Resource`，避免丢掉本次新增条目。
+登记新游戏时，更新器会备份旧的 Pegasus 配置、追加游戏条目，并刷新对应的 JSONDB 记录和 ROM 校验值。卡上缺少 Pegasus 清单时会尝试沿用 JSONDB 的平台启动配置。`--sync-resource` 同步本次处理的条目，供以后从 `Resource` 重建 JSONDB。新增条目默认采用 EmuGIF 标题和原名，可选择传入 `--details 'D:\Downloads\details.json'` 补充标题、简介等字段，例如 `{"15413": {"game": "樱花大战1", "description": "游戏简介"}}`。
 
-`--scrape` 会把封面、Logo、截图和视频补到 `media/<ROM 文件名去掉扩展名>/`，保留已有媒体。优先使用 EmuGIF 提供的原名或清单里已有的刮削名，按名称查找时要求同机种且只有一个同名结果。匹配不到时，可在 `tf_updater.json` 的 `screenscraper_games` 里按 EmuGIF ID 指定，例如 `"19016": {"search": "ScreenScraper 上的原名"}`，或填写 `{"id": 1234}` 使用 ScreenScraper 游戏 ID。修改后重跑同一条命令即可给已导入的 ROM 补媒体。此目录和文件命名由 Pegasus 自动识别。 [Pegasus 媒体目录说明](https://pegasus-frontend.org/docs/user-guide/meta-assets/)
+`--scrape` 会把封面、Logo、截图和视频补到卡上的游戏媒体目录，保留已有媒体，并把找到的文件路径写入 Pegasus 和 JSONDB。优先使用 EmuGIF 提供的原名或清单里已有的刮削名，按名称查找时要求同机种且只有一个同名结果。匹配不到时，可在 `tf_updater.json` 的 `screenscraper_games` 里按 EmuGIF ID 指定，例如 `"19016": {"search": "ScreenScraper 上的原名"}`，或填写 `{"id": 1234}` 使用 ScreenScraper 游戏 ID。若下载失败或缺少所需媒体，修正后可重跑同一条命令。 [Pegasus 媒体目录说明](https://pegasus-frontend.org/docs/user-guide/meta-assets/)
+
+### 校验卡上的 Pegasus 条目
+
+```powershell
+py -3 .\tf_updater.py verify dc --game '樱花大战1' --game '樱花大战2 愿君平安' --require-media --check-jsondb
+```
+
+`--game` 使用卡上 Pegasus 的完整标题，可重复。省略时检查整个平台。脚本读取卡上的清单，检查 ROM 和媒体实际路径及大小写、M3U 盘序和启动命令中的 ROM 路径或 URI 参数。`--require-media` 要求至少有封面和 Logo，`--check-jsondb` 回读文件并核对 SHA-256。`update --verify` 对本次处理的条目做同样的检查，搭配 `--scrape` 时同时要求封面和 Logo。校验范围是挂载卡上的文件和配置，Android 上的应用安装、存储授权、模拟器兼容性和实际启动仍需设备验证。 [Pegasus 元数据文档](https://pegasus-frontend.org/docs/user-guide/meta-files/)
 
 ### 替换卡上已有游戏的 ROM
 
