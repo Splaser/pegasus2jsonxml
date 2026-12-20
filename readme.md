@@ -10,6 +10,7 @@ Pegasus2JSONXML 用于维护复古掌机和 Android 前端的 ROM 库。项目�
 | 导出或写回前端配置 | `main.py`、`write_metadata_to_tf.py` | Pegasus 配置、Daijisho XML 和封面、ES-DE 列表和媒体、RetroArch 单游戏 override |
 | 导入新游戏和补媒体 | `tf_updater.py update`、`scrape` | 按 EmuGIF 清单下载 HTTPS 直链或识别已下载的 ROM，登记 Pegasus 和 JSONDB，可通过 ScreenScraper 补媒体 |
 | 校验 TF 卡上的 Pegasus 游戏 | `tf_updater.py verify` | 只读检查启动参数、ROM 和 M3U 路径、媒体引用，也可回读并与 JSONDB 核对 |
+| 备份卡上的 ROM 到 NAS | `tf_updater.py backup` | 校验选定游戏后保留平台内相对路径，同步 ROM 和 M3U，并回读校验 |
 | 替换现有条目的 ROM | `tf_updater.py update-json` | SFC、GBA、PS1、PS2。按 JSONDB 的游戏条目和原路径写回 |
 | 批量换版一个机种目录 | `tf_updater.py update-folder` | SFC、GBA、PS1、PS2。校验卡上版本并按发布分支匹配，也支持用 JSONDB ID 指定版本 |
 | 检查和维护本地库 | `scan_ignore_files.py`、`scan_missing_media.py`、`set_core_override.py`、`Tools/PS2Rename/` | 检查误入忽略列表的游戏和缺失媒体，修改 core，辅助 PS2 ROM 和媒体重命名 |
@@ -68,6 +69,19 @@ py -3 .\tf_updater.py verify dc --game '樱花大战1' --game '樱花大战2 愿
 ```
 
 `--game` 使用卡上 Pegasus 的完整标题，可重复。省略时检查整个平台。脚本读取卡上的清单，检查 ROM 和媒体实际路径及大小写、M3U 盘序和启动命令中的 ROM 路径或 URI 参数。`--require-media` 要求至少有封面和 Logo，`--check-jsondb` 回读文件并核对 SHA-256。`update --verify` 对本次处理的条目做同样的检查，搭配 `--scrape` 时同时要求封面和 Logo。校验范围是挂载卡上的文件和配置，Android 上的应用安装、存储授权、模拟器兼容性和实际启动仍需设备验证。 [Pegasus 元数据文档](https://pegasus-frontend.org/docs/user-guide/meta-files/)
+
+### 同步 NAS ROM 备份
+
+在本地 `tf_updater.json` 加上 `"nas_root": "Z:\\myroms"` 和 `"nas_folders": {"ss": "saturn", "dc": "dreamcast", "ps": "ps1", "snes": "snes"}`，按实际挂载位置调整。NAS 的目标机种目录需已存在，未指定映射时沿用卡上的机种目录名。也可在命令行指定 `--nas-root` 和 `--nas-folder ss=saturn`。
+
+设置后，`update --apply`、`update-json --apply` 和 `update-folder --apply` 会在卡上游戏通过 Pegasus 和 JSONDB 检查后同步 ROM。`update-folder` 同步本次成功换版的条目。需要单独补备份或重试时，用 `backup` 指定卡上的完整 Pegasus 标题。`--no-nas` 可让一次更新仅写卡。
+
+```powershell
+py -3 .\tf_updater.py backup ss --game '格兰蒂亚 PS文本移植 v1.1 [简]'
+py -3 .\tf_updater.py backup ss --game '格兰蒂亚 PS文本移植 v1.1 [简]' --apply
+```
+
+同步保留平台内相对路径和文件名。多盘游戏依据 M3U 收齐所有盘，先在 NAS 暂存并校验，再发布盘文件和 M3U，最后回读核对 SHA-256 和盘文件引用。相同内容会直接校验通过，无需重写。NAS 离线或校验失败时，已成功写卡的游戏仍可通过 `backup --apply` 重试。
 
 ### 替换卡上已有游戏的 ROM
 

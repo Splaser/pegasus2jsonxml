@@ -3,6 +3,7 @@
   "jsondb_dir": "jsondb",
   "resource_dir": "Resource",
   "backup_dir": "TF_Metadata_Backup",
+  "nas_folders": {"ss": "saturn", "dc": "dreamcast", "ps": "ps1", "snes": "snes"},
   "screenscraper_games": {},
   "folder_updates": {}
 }

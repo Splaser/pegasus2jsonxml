@@ -9,7 +9,7 @@ from copy import copy
 from http.client import HTTPException
 from pathlib import Path, PureWindowsPath
 
-from Tools.TFUpdater import collection, folder_update, pegasus_verify
+from Tools.TFUpdater import collection, folder_update, nas_backup, pegasus_verify
 from Tools.TFUpdater.emugif import rom_sync
 
 
@@ -165,17 +165,24 @@ def update_card(args, settings, scraper):
                     installs = [(entry, targets) for targets, entry in matches.items()]
                     try:
                         db_path, card_games = collection.register_roms(folder, installs, jsondb, backup, details=details)
-                        if scraper and scrape_installed(settings, scraper, folder, installs, db_path, card_games):
+                        media_failed = scraper and scrape_installed(settings, scraper, folder, installs, db_path, card_games)
+                        if media_failed:
                             result = 1
                         selected = {card_games[collection.path_key(target.relative_to(folder).as_posix())]["game"]
                                     for _, targets in installs for target in targets}
-                        if args.verify:
-                            pegasus_verify.verify_collection(folder, names=selected, require_media=args.scrape,
-                                                             db=rom_sync.read_settings(db_path))
+                        platform = installs[0][0]["consoleType"]
+                        backup_enabled = nas_backup.configured(args, settings)
+                        if args.verify or backup_enabled:
+                            manifests = pegasus_verify.verify_collection(folder, names=selected, require_media=args.scrape,
+                                                                         db=rom_sync.read_settings(db_path),
+                                                                         fingerprints=backup_enabled)
                         if args.sync_resource:
                             _, records = collection.read_collection(folder)
                             collection.sync_resource(folder, resource / folder.name,
                                                      [game for game in records if game["game"] in selected])
+                        if backup_enabled and not media_failed:
+                            nas = nas_backup.destination(args, settings, folder, platform)
+                            nas_backup.sync(folder, nas, manifests)
                     except WORK_ERRORS as error:
                         print(f"[更新待重试] {folder} → {error}", file=sys.stderr)
                         result = 1
@@ -191,6 +198,27 @@ def verify_card(args, settings):
         db = rom_sync.read_settings(collection.collection_db(jsondb, folder, args.platform))
     pegasus_verify.verify_collection(folder, names=args.game, require_media=args.require_media, db=db)
     return 0
+
+
+def backup_card(args, settings):
+    args.roms_root = rom_root(args, settings)
+    folder = rom_sync.destination_dir(args, {"consoleType": args.platform})
+    nas = nas_backup.destination(args, settings, folder, args.platform)
+    if nas is None:
+        raise ValueError("请设置 nas_root 或传入 --nas-root")
+    jsondb = setting_path(args, settings, "jsondb_dir", rom_sync.PROJECT_ROOT / "jsondb")
+    db_path = collection.collection_db(jsondb, folder, args.platform)
+    with card_lock_if_apply(args):
+        manifests = pegasus_verify.verify_collection(folder, names=args.game, db=rom_sync.read_settings(db_path),
+                                                     fingerprints=True)
+        nas_backup.sync(folder, nas, manifests, apply=args.apply)
+    return 0
+
+
+def backup_updated_game(args, settings, folder, platform, title, db):
+    if nas := nas_backup.destination(args, settings, folder, platform):
+        manifests = pegasus_verify.verify_collection(folder, names=[title], db=db, fingerprints=True)
+        nas_backup.sync(folder, nas, manifests)
 
 
 def card_lock_if_apply(args):
@@ -260,6 +288,8 @@ def replace_and_scrape(args, settings, scraper):
                 rom_sync.update_json(prepared)
             elif args.apply:
                 rom_sync.apply_rom_update(args, target)
+        if args.apply and nas_backup.configured(args, settings):
+            backup_updated_game(args, settings, folder, platform, game["game"], rom_sync.read_settings(args.json_file))
         if not args.scrape:
             return 0
         key = collection.path_key(target.relative_to(folder).as_posix())
@@ -283,6 +313,17 @@ def add_media_selection(command):
     selection.add_argument("--screen-id", type=rom_sync.above_zero, help="ScreenScraper 游戏 ID")
 
 
+def add_nas_options(command, *, optional=True):
+    root = command.add_mutually_exclusive_group()
+    root.add_argument("--nas-root", type=Path, help="覆盖配置中的 NAS ROM 根目录")
+    if optional:
+        root.add_argument("--no-nas", action="store_true", help="此批次仅更新 TF 卡")
+    else:
+        command.set_defaults(no_nas=False)
+    command.add_argument("--nas-folder", type=rom_sync.platform_folder, action="append", default=[],
+                         help="NAS 机种目录映射，例如 ss=saturn")
+
+
 def main(argv=None):
     parser, commands = rom_sync.build_parser()
     updater = commands.add_parser("update", help="下载或导入 ROM，登记 Pegasus 和 JSONDB，并可补齐媒体")
@@ -301,6 +342,7 @@ def main(argv=None):
     updater.add_argument("--verify", action="store_true", help="写入后校验 Pegasus、ROM 和 JSONDB")
     updater.add_argument("--sync-resource", action="store_true", help="同步已处理条目到本地 Resource 平台清单")
     rom_sync.add_rom_options(updater)
+    add_nas_options(updater)
 
     verifier = commands.add_parser("verify", help="只读校验卡上的 Pegasus ROM、启动参数和媒体")
     verifier.add_argument("platform", choices=rom_sync.PLATFORMS, help="EmuGIF 机种代码")
@@ -309,6 +351,14 @@ def main(argv=None):
     verifier.add_argument("--folder", type=rom_sync.platform_folder, action="append", default=[], help="机种目录映射")
     verifier.add_argument("--require-media", action="store_true", help="要求封面和 Logo 存在")
     verifier.add_argument("--check-jsondb", action="store_true", help="核对 JSONDB 并计算文件的 SHA-256")
+
+    backup = commands.add_parser("backup", help="校验卡上现有游戏并同步到 NAS")
+    backup.add_argument("platform", choices=rom_sync.PLATFORMS, help="EmuGIF 机种代码")
+    backup.add_argument("--game", action="append", required=True, help="Pegasus 中的完整标题，可重复")
+    backup.add_argument("--roms-root", type=Path, help="覆盖配置中的 TF 卡 ROM 根目录")
+    backup.add_argument("--folder", type=rom_sync.platform_folder, action="append", default=[], help="TF 卡机种目录映射")
+    backup.add_argument("--apply", action="store_true", help="写入 NAS，默认预览")
+    add_nas_options(backup, optional=False)
 
     folder = commands.add_parser("update-folder", help="预览或批量替换指定 TF 卡机种目录中已有的 ROM")
     folder.add_argument("target", type=Path, help="ROM 根目录下的机种目录名或绝对路径")
@@ -319,6 +369,7 @@ def main(argv=None):
     folder.add_argument("--aria2", default="aria2c", help="下载已授权百度网盘文件时使用的 aria2c")
     folder.add_argument("--chdman", type=Path, metavar="EXE", help="验证卡上重新压缩过的 CHD 以识别当前版本")
     rom_sync.add_rom_options(folder)
+    add_nas_options(folder)
 
     scraper = commands.add_parser("scrape", help="为卡上指定 ROM 补媒体")
     scraper.add_argument("platform", choices=rom_sync.PLATFORMS, help="EmuGIF 机种代码")
@@ -332,6 +383,7 @@ def main(argv=None):
     replacement.add_argument("--scrape", action="store_true", help="换版后通过 ScreenScraper 补媒体")
     replacement.add_argument("--chdman", type=Path, metavar="EXE", help="将 PS2 DVD ISO 转成 CHD 再换版")
     add_media_selection(replacement)
+    add_nas_options(replacement)
 
     args = parser.parse_args(argv)
     if args.command == "update" and args.unverified and args.file is None:
@@ -350,9 +402,15 @@ def main(argv=None):
             return update_card(args, settings, client)
         if args.command == "verify":
             return verify_card(args, settings)
+        if args.command == "backup":
+            return backup_card(args, settings)
         if args.command == "update-folder":
             db_root = setting_path(args, settings, "jsondb_dir", rom_sync.PROJECT_ROOT / "jsondb")
-            return folder_update.update_folder(args, settings, rom_root(args, settings), db_root)
+            callback = None
+            if args.apply and nas_backup.configured(args, settings):
+                def callback(folder, platform, game, db):
+                    backup_updated_game(args, settings, folder, platform, game["game"], db)
+            return folder_update.update_folder(args, settings, rom_root(args, settings), db_root, on_updated=callback)
         if args.command == "scrape":
             args.roms_root = rom_root(args, settings)
             with card_lock_if_apply(args):

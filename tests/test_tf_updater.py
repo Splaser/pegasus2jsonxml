@@ -159,7 +159,10 @@ class CardUpdateTest(unittest.TestCase):
         metadata.write_text('collection: DC\nlaunch: am start -n emulator/.Activity -e ROM "{file.path}"\n',
                             encoding="utf-8")
         self.config.write_text(json.dumps({"roms_root": "card", "jsondb_dir": "jsondb", "backup_dir": "backup",
-                                           "resource_dir": "Resource"}), encoding="utf-8")
+                                           "resource_dir": "Resource", "nas_root": "nas",
+                                           "nas_folders": {"dc": "dreamcast"}}), encoding="utf-8")
+        nas = self.root / "nas" / "dreamcast"
+        nas.mkdir(parents=True)
         downloads = self.root / "incoming" / "edition"
         downloads.mkdir(parents=True)
         payloads = [b"first game disc", b"and the second game disc"]
@@ -189,6 +192,7 @@ class CardUpdateTest(unittest.TestCase):
         with patch.object(tf_updater, "open_scraper") as open_client:
             open_client.return_value.scrape.side_effect = [RuntimeError("try again"), None, None]
             self.run_update(*flags, expected=1)
+            self.assertEqual(list(nas.iterdir()), [])
             open_client.return_value.scrape.side_effect = add_media
             self.run_update(*flags)
             written = metadata.read_bytes(), resource.read_bytes()
@@ -200,6 +204,9 @@ class CardUpdateTest(unittest.TestCase):
         self.assertEqual(entry["game"], "Localized Title")
         self.assertEqual(entry["description"], "Two-disc edition.")
         self.assertTrue(entry["file"].endswith(".m3u"))
+        self.assertEqual({file.name for file in nas.iterdir()}, set(entry["roms"]))
+        for name in entry["roms"]:
+            self.assertEqual((nas / name).read_bytes(), (card / name).read_bytes())
         playlist = card / entry["file"]
         self.assertEqual(playlist.read_text(encoding="utf-8").splitlines(), entry["roms"][1:])
         self.assertEqual([(card / name).read_bytes() for name in entry["roms"][1:]], payloads)
@@ -209,11 +216,20 @@ class CardUpdateTest(unittest.TestCase):
         self.assertEqual(records[0]["game"], "Other title")
 
         args = ["--config", str(self.config), "verify", "dc", "--game", "Localized Title", "--require-media"]
+        backup = ["--config", str(self.config), "backup", "dc", "--game", "Localized Title"]
+        disc = nas / entry["roms"][1]
+        disc.write_bytes(b"bad NAS copy")
         output = io.StringIO()
         with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+            self.assertEqual(tf_updater.main(backup), 0, output.getvalue())
+            self.assertEqual(disc.read_bytes(), b"bad NAS copy")
+            self.assertEqual(tf_updater.main([*backup, "--apply"]), 0, output.getvalue())
+            self.assertEqual(disc.read_bytes(), payloads[0])
             self.assertEqual(tf_updater.main([*args, "--check-jsondb"]), 0, output.getvalue())
             playlist.write_text("\n".join(reversed(entry["roms"][1:])), encoding="utf-8")
             self.assertEqual(tf_updater.main(args), 1)
+            self.assertEqual(tf_updater.main([*backup, "--apply"]), 1)
+            self.assertNotEqual((nas / playlist.name).read_bytes(), playlist.read_bytes())
             self.assertIn("M3U 盘序", output.getvalue())
             playlist.write_text("\n".join(entry["roms"][1:]), encoding="utf-8")
             cover = entry["assets"]["box_front"]

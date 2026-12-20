@@ -2,7 +2,7 @@
 
 import re
 import shlex
-from pathlib import PurePosixPath, PureWindowsPath
+from pathlib import PureWindowsPath
 
 from Tools.metadata_scanner import infer_default_media_base
 from Tools.rom_scanner import RomHasher
@@ -67,7 +67,7 @@ def media_paths(root, game, require_media):
         card_path(root, path)
 
 
-def validate_game(root, header, game, *, require_media=False, db_row=None):
+def validate_game(root, header, game, *, require_media=False, db_row=None, fingerprints=False):
     paths = [card_path(root, relative) for relative in game.get("roms") or [game["file"]]]
     if len(paths) != len(set(paths)):
         raise ValueError("Pegasus 清单重复引用了同一个文件")
@@ -83,25 +83,31 @@ def validate_game(root, header, game, *, require_media=False, db_row=None):
                 if index == len(arguments) or "/" not in arguments[index]:
                     raise ValueError("Android 启动命令的 Activity 格式无效")
     playlists = [p for p in paths if p.suffix.lower() == ".m3u"]
+    files = paths
     if playlists:
         if playlists != paths[:1]:
             raise ValueError("M3U 应为唯一的列表并放在第一项")
-        validate_playlist(root, playlists[0], paths[1:])
+        files = [playlists[0], *validate_playlist(root, playlists[0], paths[1:])]
     media_paths(root, game, require_media)
-    if db_row is not None:
-        if db_row.get("roms") != game.get("roms"):
-            raise ValueError("JSONDB 与 Pegasus ROM 清单不一致")
-        records = {collection.path_key(r["rom_rel"]): r for r in db_row.get("rom_hashes", [])}
+    if db_row is not None and db_row.get("roms") != game.get("roms"):
+        raise ValueError("JSONDB 与 Pegasus ROM 清单不一致")
+    manifest = {}
+    if db_row is not None or fingerprints:
+        records = {collection.path_key(r["rom_rel"]): r for r in (db_row or {}).get("rom_hashes", [])}
         hasher = RomHasher()
-        for path in paths:
-            record = records.get(collection.path_key(path.relative_to(root).as_posix()), {})
+        for path in files if fingerprints else paths:
+            relative = path.relative_to(root).as_posix()
+            record = records.get(collection.path_key(relative))
             size, digest, _ = hasher.hash_rom(path)
-            if record.get("sha256_full") != digest or record.get("size") != size:
+            if db_row is not None and (path in paths or record is not None) and (
+                record is None or record.get("sha256_full") != digest or record.get("size") != size
+            ):
                 raise ValueError(f"JSONDB ROM 哈希与回读内容不一致：{path.name}")
-    return PurePosixPath(paths[0].relative_to(root).as_posix())
+            manifest[relative] = (size, digest)
+    return paths[0].relative_to(root).as_posix(), manifest
 
 
-def verify_collection(folder, *, names=(), require_media=False, db=None):
+def verify_collection(folder, *, names=(), require_media=False, db=None, fingerprints=False):
     root = folder.resolve()
     header, games = collection.read_collection(root)
     if not games:
@@ -118,12 +124,15 @@ def verify_collection(folder, *, names=(), require_media=False, db=None):
         for key in collection.rom_keys(game):
             owners[key] = owners.get(key, 0) + 1
     db_games = db["games"] if db is not None else []
+    manifests = {}
     for game in selected:
         if any(owners[key] > 1 for key in collection.rom_keys(game)):
             raise ValueError(f"多个 Pegasus 条目引用同一个 ROM：{game['game']}")
         matching = [row for row in db_games if row.get("file") == game.get("file")]
         if db is not None and len(matching) != 1:
             raise ValueError(f"JSONDB 中没有唯一对应的条目：{game['game']}")
-        path = validate_game(root, header, game, require_media=require_media,
-                             db_row=matching[0] if matching else None)
+        path, manifest = validate_game(root, header, game, require_media=require_media,
+                                       db_row=matching[0] if matching else None, fingerprints=fingerprints)
         print(f"[Pegasus 校验通过] {game['game']} → {path}")
+        manifests[game["game"]] = manifest
+    return manifests

@@ -341,7 +341,7 @@ def index_local(directory, releases, maximum):
     return found
 
 
-def update_folder(args, settings, root, db_root):
+def update_folder(args, settings, root, db_root, *, on_updated=None):
     args.roms_root = root.resolve()
     folder, platform, db_path = resolve_collection(args, args.roms_root, db_root)
     excluded, rules = folder_options(settings, folder.name)
@@ -388,6 +388,11 @@ def update_folder(args, settings, root, db_root):
                 result.reason = str(error)
             if result.db_changed:
                 rom_sync.save_catalog(db_path, db)
+            if on_updated and result.status == "已更新":
+                try:
+                    on_updated(folder, platform, game, db)
+                except FILE_ERRORS as error:
+                    result.status, result.reason = "失败", f"NAS 备份待重试：{error}"
         for paths in groups:
             unknown = sorted(path for path in paths if path not in owners)
             if unknown:
