@@ -772,9 +772,11 @@ Daijisho 平台模板 JSON 和数据库直写不属于这个导出：平台/Play
 
 ---
 
-## 本地 MCP 单游戏换版
+## 本地 MCP 游戏换版
 
-`tf_mcp.py` 通过 stdio 复用 Python 更新器的 EmuGIF 校验和原位覆盖。首版支持 SFC、GBA、PS1、PS2 已有的单 ROM 游戏，来源为格式匹配的 ROM 或 ZIP。CHD 需配置 `chdman` 并通过完整性校验。新增条目、多盘和 ISO 转 CHD 继续使用 Python CLI。
+[MCP 开发进度](MCP_PROGRESS.md)记录已完成功能、验证结果和下一步。
+
+`tf_mcp.py` 通过 stdio 复用 Python 更新器的 EmuGIF 校验和原位覆盖。支持 SFC、GBA、PS1、PS2 的单游戏换版和按机种批量换版，来源为已下载、格式匹配的 ROM 或 ZIP。CHD 需配置 `chdman` 并通过完整性校验。新增条目和 ISO 转 CHD 使用 Python CLI。
 
 在项目目录安装 MCP 依赖。
 
@@ -808,6 +810,13 @@ tool_timeout_sec = 900
 2. 确认预览里的目标后，在同一 MCP 会话调用 `apply_rom_update`，只传 `plan_id`。服务会复核计划，原位更新 ROM，刷新 JSONDB 的 ROM 哈希，再按 Pegasus 清单回读。文件变更或进程重启后需重新预览。
 3. 工具只返回一条 JSON 摘要。详细日志按计划 ID 存在 `mcp_log_dir`，默认是配置文件旁的 `.tf-mcp/`。下载文件可留作重试。执行失败时摘要会标明阶段，若已部分写入，可修正问题后重新预览并执行。
 
+### 按机种批量换版
+
+1. 调用 `preview_platform_update`，传入 `platform`。可用 `download_subdir` 限定扫描范围，相对于 `download_dir`，默认扫描整个下载目录。
+2. 预览沿用 `update-folder` 的配置和匹配规则，包括 `folder_updates` 中的排除项及指定版本。自动选版要求能识别卡上版本并找到同一发布分支的本地资源。默认清单可按机种自动选用，例如 `emugif_catalog_gba.json`。摘要返回候选和跳过数量及最多五项示例，逐条结果留在本机日志。
+3. 用同一个 `apply_rom_update` 执行预览的 `plan_id`。加锁后复核配置、下载文件、卡上目标和 NAS 目标。仅写入预览选定的版本，保留现有路径和条目。多盘先校验并暂存所需盘，再逐盘替换，已有 M3U 随盘文件一并回读和同步。
+4. 若某款写入、回读或备份失败，暂停后续游戏。摘要返回失败阶段和已经写入、校验及备份的数量。处理问题后重新预览剩余 ROM，若只有 NAS 未完成可用 CLI 的 `backup` 单独补同步。
+
 ## 后续 TODO
 
 ### 按目录换版的后续验证
@@ -820,7 +829,7 @@ tool_timeout_sec = 900
 
 - [ ] 支持查询和修改 Pegasus 条目。按机种和 ROM 相对路径唯一定位，首批开放标题、排序名、简介和开发商。预览字段差异，写入时保留注释、自定义字段和其他条目，备份后替换文件，并同步 JSONDB 中对应的条目。
 - [ ] 支持查询 EmuGIF 发布和预览新增导入，复用 `update` 和 `update-folder` 的匹配及校验。补上候选版本比较和单独的清单刷新入口。
-- [ ] 批量和多盘更新先支持预览。补齐部分写入后的恢复、JSONDB 同步状态和重试，再开放批量执行并用实际 TF 卡验证。
+- [ ] 用实际 TF 卡验证 MCP 批量和多盘更新，补上从部分写入或备份失败状态直接恢复的入口。
 
 ### 其他计划
 

@@ -215,21 +215,21 @@ def target_paths(args, db, folder, game, rels):
     return targets
 
 
+def stage_local_disc(stack, target, spec, paths, limit):
+    with verified_asset(paths, spec) as match:
+        if match is None:
+            return None
+        asset, hashes = match
+        with asset.open_source() as source:
+            pending = stack.enter_context(rom_sync.stage_update(source, target, asset, hashes, limit))
+        return pending, target, asset, hashes
+
+
 def stage_disc(stack, target, spec, release, local, remote, args, work):
     limit = args.max_mib * rom_sync.BUFFER_SIZE
     if spec["size"] > limit:
         raise ValueError(f"{target.name} 超过 --max-mib 指定的上限")
-
-    def stage(paths):
-        with verified_asset(paths, spec) as match:
-            if match is None:
-                return None
-            asset, hashes = match
-            with asset.open_source() as source:
-                pending = stack.enter_context(rom_sync.stage_update(source, target, asset, hashes, limit))
-            return pending, target, asset, hashes
-
-    staged = stage(local.get(id(spec), ())) if local is not None else None
+    staged = stage_local_disc(stack, target, spec, local.get(id(spec), ()), limit) if local is not None else None
     if staged:
         return staged
     if local is not None:
@@ -237,7 +237,7 @@ def stage_disc(stack, target, spec, release, local, remote, args, work):
     if remote:
         try:
             download_baidu(SimpleNamespace(path=remote, fs_id=None, out_dir=work, aria2=args.aria2))
-            staged = stage(sorted(work.iterdir()))
+            staged = stage_local_disc(stack, target, spec, sorted(work.iterdir()), limit)
             if staged:
                 return staged
         except FILE_ERRORS as error:
@@ -247,7 +247,7 @@ def stage_disc(stack, target, spec, release, local, remote, args, work):
         download = work / f"source{suffix}"
         try:
             rom_sync.download(link, download, limit)
-            staged = stage([download])
+            staged = stage_local_disc(stack, target, spec, [download], limit)
             if staged:
                 return staged
         except FILE_ERRORS as error:
@@ -257,7 +257,7 @@ def stage_disc(stack, target, spec, release, local, remote, args, work):
     raise ValueError(f"缺少经过校验的来源文件：{target.name}")
 
 
-def update_game(args, db, folder, platform, releases, local, rule, game, rels, result):
+def update_game(args, db, folder, platform, releases, local, rule, game, rels, result, *, on_candidate=None):
     if rule and len(rels) > 1 and not rule.get("rom_paths"):
         raise ValueError("指定多盘版本时，请用 rom_paths 明确各盘对应的 JSONDB 路径")
     if rule.get("rom_paths"):
@@ -296,6 +296,8 @@ def update_game(args, db, folder, platform, releases, local, rule, game, rels, r
                 result.status = "缺少来源"
             sources.append(f"{target.relative_to(folder).as_posix()}（{note}）")
         result.reason = "，".join(sources)
+        if on_candidate and local is not None and result.status == "可更新":
+            on_candidate(game, release, targets, [(target, spec, local[id(spec)]) for target, spec, _ in pending])
         return
     with ExitStack() as stack:
         work = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="emugif-folder-")))
@@ -341,17 +343,23 @@ def index_local(directory, releases, maximum):
     return found
 
 
-def update_folder(args, settings, root, db_root, *, on_updated=None):
+def folder_catalog(path, platform, *, refresh=False):
+    if path == rom_sync.CATALOG:
+        platform_catalog = path.with_stem(f"{path.stem}_{platform}")
+        if refresh or platform_catalog.is_file():
+            return platform_catalog
+    return path
+
+
+def collect_updates(args, settings, root, db_root, *, on_updated=None, on_candidate=None, use_platform_catalog=True):
     args.roms_root = root.resolve()
     folder, platform, db_path = resolve_collection(args, args.roms_root, db_root)
     excluded, rules = folder_options(settings, folder.name)
     if args.directory is not None and not args.directory.is_dir():
         raise ValueError(f"找不到下载目录：{args.directory}")
     extensions = {"." + ext for ext in rom_sync.PLATFORMS[platform][1].split()} | {".zip"}
-    if args.catalog == rom_sync.CATALOG:
-        platform_catalog = args.catalog.with_stem(f"{args.catalog.stem}_{platform}")
-        if args.refresh or platform_catalog.is_file():
-            args.catalog = platform_catalog
+    if use_platform_catalog:
+        args.catalog = folder_catalog(args.catalog, platform, refresh=args.refresh)
     if args.refresh:
         rom_sync.scan(args, console_type=platform)
     releases = [game for game in rom_sync.load_catalog(args.catalog)
@@ -382,7 +390,8 @@ def update_folder(args, settings, root, db_root, *, on_updated=None):
                 result.status, result.reason = "跳过", "Pegasus / JSONDB 路径缺失、重复或不一致"
                 continue
             try:
-                update_game(args, db, folder, platform, releases, local, rules.get(result.id, {}), game, rels, result)
+                update_game(args, db, folder, platform, releases, local, rules.get(result.id, {}), game, rels, result,
+                            on_candidate=on_candidate)
             except FILE_ERRORS as error:
                 result.status = "失败" if args.apply and (result.release or result.updated) else "跳过"
                 result.reason = str(error)
@@ -410,4 +419,9 @@ def update_folder(args, settings, root, db_root, *, on_updated=None):
         print(f"[{result.status}] {result.game}{release}{reason}")
     counts = Counter(result.status for result in results)
     print("汇总：" + "，".join(f"{status} {count}" for status, count in counts.items()))
-    return int(bool(counts["失败"]))
+    return results
+
+
+def update_folder(args, settings, root, db_root, *, on_updated=None):
+    results = collect_updates(args, settings, root, db_root, on_updated=on_updated)
+    return int(any(result.status == "失败" for result in results))
