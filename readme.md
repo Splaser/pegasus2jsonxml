@@ -772,6 +772,42 @@ Daijisho 平台模板 JSON 和数据库直写不属于这个导出：平台/Play
 
 ---
 
+## 本地 MCP 单游戏换版
+
+`tf_mcp.py` 通过 stdio 复用 Python 更新器的 EmuGIF 校验和原位覆盖。首版支持 SFC、GBA、PS1、PS2 已有的单 ROM 游戏，来源为格式匹配的 ROM 或 ZIP。CHD 需配置 `chdman` 并通过完整性校验。新增条目、多盘和 ISO 转 CHD 继续使用 Python CLI。
+
+在项目目录安装 MCP 依赖。
+
+```powershell
+py -3 -m pip install -r requirements-mcp.txt
+```
+
+在给 MCP 使用的本地 JSON 配置中显式设置 `roms_root`、`jsondb_dir`、`download_dir`。相对路径以配置文件所在目录为准。测试时可以用已有 Pegasus 清单和 JSONDB 的临时副本。
+
+```json
+{
+  "roms_root": "card/roms",
+  "jsondb_dir": "db",
+  "download_dir": "incoming",
+  "mcp_log_dir": "logs"
+}
+```
+
+可选配置包括 `folders`（站点平台代码到卡上目录名）、`max_mib`（默认 2048）、`chdman` 可执行文件路径，以及与 CLI 共用的 `nas_root` 和 `nas_folders`。启用 NAS 时，TF 卡及 JSONDB 回读通过后才同步对应 ROM 并校验备份。
+
+在 Codex 的 `config.toml` 中添加 stdio 服务器并换成实际绝对路径。较大的 CHD 可按需调长单次调用超时。 [Codex 配置参考](https://developers.openai.com/codex/config-reference)
+
+```toml
+[mcp_servers.pegasus_tf]
+command = "py"
+args = ["-3", "E:/retro/pegasus2jsonxml/tf_mcp.py", "--config", "C:/local/tf-mcp.json", "--catalog", "E:/retro/pegasus2jsonxml/emugif_catalog.json"]
+tool_timeout_sec = 900
+```
+
+1. 调用 `preview_rom_update`，传入 `platform`（`sfc`、`gba`、`ps1`、`ps2`）、`game`（JSONDB 条目 ID 或精确标题）、`source`（相对于 `download_dir` 的文件名）和 `emugif_id`。
+2. 确认预览里的目标后，在同一 MCP 会话调用 `apply_rom_update`，只传 `plan_id`。服务会复核计划，原位更新 ROM，刷新 JSONDB 的 ROM 哈希，再按 Pegasus 清单回读。文件变更或进程重启后需重新预览。
+3. 工具只返回一条 JSON 摘要。详细日志按计划 ID 存在 `mcp_log_dir`，默认是配置文件旁的 `.tf-mcp/`。下载文件可留作重试。执行失败时摘要会标明阶段，若已部分写入，可修正问题后重新预览并执行。
+
 ## 后续 TODO
 
 ### 按目录换版的后续验证
@@ -782,10 +818,8 @@ Daijisho 平台模板 JSON 和数据库直写不属于这个导出：平台/Play
 
 ### 面向 AI Agent 的本地 MCP 服务
 
-- [ ] 用官方 Python MCP SDK 提供本地 `stdio` 入口。TF 卡 ROM 根目录、JSONDB、下载目录和外部程序路径由本机配置指定，工具返回结构化结果，运行日志写到 `stderr`。
 - [ ] 支持查询和修改 Pegasus 条目。按机种和 ROM 相对路径唯一定位，首批开放标题、排序名、简介和开发商。预览字段差异，写入时保留注释、自定义字段和其他条目，备份后替换文件，并同步 JSONDB 中对应的条目。
-- [ ] 支持查询 EmuGIF 发布、预览新增导入和原位换版。复用 `update`、`update-json` 和 `update-folder` 的匹配、校验及路径保护，返回当前版本、候选 EmuGIF ID、目标路径、来源状态和跳过原因。刷新清单单独提供入口。
-- [ ] 预览生成 `plan_id`，应用时只执行计划内的条目，加锁后复核源文件、目标文件和配置。首版先支持单游戏、单 ROM 写入，返回逐项结果、备份位置和可重试状态。
+- [ ] 支持查询 EmuGIF 发布和预览新增导入，复用 `update` 和 `update-folder` 的匹配及校验。补上候选版本比较和单独的清单刷新入口。
 - [ ] 批量和多盘更新先支持预览。补齐部分写入后的恢复、JSONDB 同步状态和重试，再开放批量执行并用实际 TF 卡验证。
 
 ### 其他计划

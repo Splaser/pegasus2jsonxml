@@ -750,14 +750,17 @@ def stage_update(source, target, asset, hashes, max_bytes):
             staged.unlink(missing_ok=True)
 
 
-def commit_update(staged, target, asset, hashes, *, existing_only=False):
+def commit_update(staged, target, asset, hashes, *, existing_only=False, before_commit=None):
     key = hashlib.sha256(target.name.casefold().encode()).hexdigest()[:16]
     with update_lock(target.parent, f".emugif-{key}.lock"):
         if target.is_symlink() or (target.exists() and not target.is_file()):
             raise ValueError(f"目标路径在写入前发生变化：{target}")
         if existing_only and not target.is_file():
             raise ValueError(f"卡上的目标 ROM 已不存在：{target}")
-        if target.is_file() and same_rom(target, asset.extension, hashes):
+        unchanged = target.is_file() and same_rom(target, asset.extension, hashes)
+        if before_commit is not None:
+            before_commit(staged)
+        if unchanged:
             print(f"[已是相同内容] {target}")
             return False
         staged.replace(target)
@@ -765,15 +768,16 @@ def commit_update(staged, target, asset, hashes, *, existing_only=False):
         return True
 
 
-def save_update(source, target, asset, hashes, max_bytes):
+def save_update(source, target, asset, hashes, max_bytes, *, before_commit=None):
     with stage_update(source, target, asset, hashes, max_bytes) as staged:
-        commit_update(staged, target, asset, hashes)
+        commit_update(staged, target, asset, hashes, existing_only=before_commit is not None,
+                      before_commit=before_commit)
 
 
-def update_json(args):
+@contextmanager
+def matched_json_replacement(args, platform, game, target):
     if not args.file.is_file():
         raise ValueError(f"找不到来源文件：{args.file}")
-    platform, game, target = json_target(args)
     extensions = set(allowed_extensions({"consoleType": platform}))
     suffix = target.suffix.lower().lstrip(".")
     if suffix != "zip":
@@ -801,9 +805,16 @@ def update_json(args):
         if len(matches) != 1:
             raise ValueError(f"找到 {len(matches)} 个符合目标格式、大小和校验要求的 ROM，请确认来源文件")
         asset, hashes = matches[0]
+        yield asset, hashes, max_bytes
+
+
+def update_json(args):
+    platform, game, target = json_target(args)
+    with matched_json_replacement(args, platform, game, target) as replacement:
+        asset, _, _ = replacement
         print(f"[{'准备写入' if args.apply else '预览'}] {game['game']}：{asset.label} → {target}")
         if args.apply:
-            apply_rom_update(args, target, replacement=(asset, hashes, max_bytes))
+            apply_rom_update(args, target, replacement=replacement)
 
 
 @contextmanager
@@ -820,7 +831,7 @@ def update_lock(root, filename=".tf-updater.lock"):
         lock.unlink(missing_ok=True)
 
 
-def apply_rom_update(args, target, *, replacement=None):
+def apply_rom_update(args, target, *, replacement=None, before_commit=None):
     db_path = args.json_file.resolve()
     with update_lock(db_path.parent, JSONDB_LOCK):
         data = read_settings(db_path)
@@ -829,9 +840,10 @@ def apply_rom_update(args, target, *, replacement=None):
             raise ValueError("JSON ROM 路径在更新期间发生变化")
         if replacement is not None:
             asset, hashes, maximum = replacement
-            target.parent.mkdir(parents=True, exist_ok=True)
+            if before_commit is None:
+                target.parent.mkdir(parents=True, exist_ok=True)
             with asset.open_source() as source:
-                save_update(source, target, asset, hashes, maximum)
+                save_update(source, target, asset, hashes, maximum, before_commit=before_commit)
 
         folder = destination_dir(args, {"consoleType": platform})
         if refresh_rom_hash(game, folder, target):

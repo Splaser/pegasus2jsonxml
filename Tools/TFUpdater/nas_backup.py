@@ -76,7 +76,9 @@ def sync_game(card, nas, title, manifest, *, apply):
     print(f"[NAS 回读通过] {title} → {nas}，写入 {len(changed)}，校验 {len(targets)} 个文件")
 
 
-def sync(card, nas, manifests, *, apply=True):
+def sync(card, nas, manifests, *, apply=True, before_sync=None):
     with rom_sync.update_lock(nas, ".tf-nas-backup.lock") if apply else nullcontext():
+        if before_sync is not None:
+            before_sync()
         for title, manifest in manifests.items():
             sync_game(card.resolve(), nas, title, manifest, apply=apply)

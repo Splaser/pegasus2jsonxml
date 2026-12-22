@@ -7,12 +7,17 @@ from pathlib import Path
 from .emugif import rom_sync
 
 
-def run_chdman(binary, command, *arguments):
+def run_chdman(binary, command, *arguments, log_output=False):
     try:
         result = subprocess.run([str(binary), command, *map(str, arguments)], capture_output=True,
                                 text=True, errors="replace", check=False)
     except OSError as error:
         raise ValueError(f"无法运行 chdman：{binary}（{error}）") from error
+    if log_output:
+        print(f"[chdman {command}] 退出码 {result.returncode}")
+        for output in (result.stdout, result.stderr):
+            if output:
+                print(output, end="" if output.endswith("\n") else "\n")
     # chdman exits with status 1 after printing help, including for valid commands.
     if result.returncode and not (command == "help" and result.returncode == 1):
         message = (result.stderr or result.stdout).strip().splitlines()
