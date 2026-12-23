@@ -116,9 +116,39 @@ class MCPUpdateTest(unittest.TestCase):
         self.assertEqual(result["stage"], "nas")
         self.assertEqual(result["games_verified"], 1)
         self.assertEqual(result["nas_verified"], 0)
+        self.assertEqual(result["backup_pending"], "Fixture")
         self.assertEqual(second.read_bytes(), b"old second")
         self.assertEqual(self.rom.read_bytes(), self.source.read_bytes())
         self.assertEqual(updater.apply(preview["plan_id"])["status"], "already_processed")
+
+    def test_single_game_backup_can_resume_without_an_update_plan_or_source(self):
+        updater = Updater(self.config, self.catalog)
+        preview = self.preview(updater)
+        with patch("tf_mcp.nas_backup.sync", side_effect=OSError("offline")):
+            result = updater.apply(preview["plan_id"])
+        self.assertEqual(result["status"], "partial", result)
+        self.assertEqual(result["stage"], "nas")
+        self.assertEqual(result["roms_verified"], 1)
+        self.assertEqual(result["backup_pending"], "Fixture")
+        self.source.unlink()
+        rom = self.rom.read_bytes()
+        db = self.db.read_bytes()
+        updater = Updater(self.config, self.catalog)
+        self.assertEqual(updater.backup("gba", "Fixture")["status"], "ready")
+        self.assertEqual(self.backup.read_bytes(), b"old fixture")
+        self.rom.write_bytes(b"card changed")
+        self.assertEqual(updater.backup("gba", "Fixture", apply=True)["status"], "failed")
+        self.assertEqual(updater.backup("gba", "", apply=True)["status"], "failed")
+        self.assertEqual(self.backup.read_bytes(), b"old fixture")
+        self.rom.write_bytes(rom)
+        result = updater.backup("gba", "Fixture", apply=True)
+        self.assertEqual(result["status"], "backed_up", result)
+        self.assertTrue(result["nas_verified"])
+        self.assertEqual(self.backup.read_bytes(), rom)
+        self.assertEqual(self.rom.read_bytes(), rom)
+        self.assertEqual(self.db.read_bytes(), db)
+        self.assertEqual(self.metadata.read_bytes(), self.initial_metadata)
+        self.assertEqual(updater.backup("gba", "Fixture", apply=True)["status"], "backed_up")
 
     def test_platform_selects_the_new_local_release_on_the_installed_branch(self):
         branch = self.source.parent / "staged"
@@ -128,7 +158,8 @@ class MCPUpdateTest(unittest.TestCase):
         (branch / "other.gba").write_bytes(wrong)
         releases = [self.release("10", "Fixture", "gba", "gba", [self.rom.read_bytes()]),
                     self.release("20", "Fixture", "gba", "gba", [(branch / self.source.name).read_bytes()]),
-                    self.release("30", "Fixture", "gba", "gba", [wrong])]
+                    self.release("30", "Fixture", "gba", "gba", [wrong]),
+                    self.release("40", "Fixture", "gba", "gba", [b"not downloaded"])]
         for index, release in enumerate(releases, 1):
             release.update(orgTitle="Fixture", language="简", sourceRom="Other" if index == 3 else "Original",
                            publishTime=index)
@@ -137,9 +168,18 @@ class MCPUpdateTest(unittest.TestCase):
         preview = updater.preview_platform("gba", "staged")
         self.assertEqual(preview["status"], "ready", preview)
         self.assertEqual([entry["emugif_id"] for entry in preview["sample"]], ["20"])
+        self.assertEqual(preview["games_missing_latest"], 1)
+        self.assertEqual(preview["missing_latest_sample"], [
+            {"game": "Fixture", "installed_emugif_ids": ["10"], "latest_emugif_id": "40",
+             "missing": [{"rom_path": "007.gba", "extension": "gba", "size": len(b"not downloaded")}]},
+        ])
         result = updater.apply(preview["plan_id"])
         self.assertEqual(result["status"], "applied", result)
         self.assertEqual(self.rom.read_bytes(), (branch / self.source.name).read_bytes())
+        preview = updater.preview_platform("gba", "staged")
+        self.assertEqual(preview["status"], "no_updates", preview)
+        self.assertEqual(preview["counts"], {"新版缺少来源": 1})
+        self.assertEqual(preview["missing_latest_sample"][0]["installed_emugif_ids"], ["20"])
 
     def test_platform_multidisc_preserves_playlist_and_backs_up_all_members(self):
         card = self.root / "card/PS1"
@@ -216,7 +256,7 @@ class MCPUpdateTest(unittest.TestCase):
                 await session.initialize()
                 tools = await session.list_tools()
                 self.assertEqual({tool.name for tool in tools.tools},
-                                 {"preview_rom_update", "preview_platform_update", "apply_rom_update"})
+                                 {"preview_rom_update", "preview_platform_update", "apply_rom_update", "backup_roms"})
 
                 async def call(name, arguments):
                     result = await session.call_tool(name, arguments)
@@ -242,6 +282,14 @@ class MCPUpdateTest(unittest.TestCase):
                 self.assertIn("NAS 回读通过", log.read_text(encoding="utf-8"))
                 self.assertEqual((await call("apply_rom_update", arguments))["status"], "already_applied")
                 self.assertEqual((await call("apply_rom_update", {"plan_id": "../config"}))["status"], "unknown_plan")
+
+                self.backup.write_bytes(b"old fixture")
+                arguments = {"platform": "gba", "game": "Fixture"}
+                self.assertEqual((await call("backup_roms", arguments))["status"], "ready")
+                self.assertEqual(self.backup.read_bytes(), b"old fixture")
+                result = await call("backup_roms", {**arguments, "apply": True})
+                self.assertEqual(result["status"], "backed_up", result)
+                self.assert_applied()
 
                 self.rom.write_bytes(b"old fixture")
                 second = self.prepare_batch()

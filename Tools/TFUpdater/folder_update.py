@@ -27,6 +27,9 @@ class UpdateResult:
     status: str = ""
     reason: str = ""
     release: str = ""
+    installed_releases: list[str] = field(default_factory=list)
+    latest_release: str = ""
+    missing_latest: list[dict] = field(default_factory=list)
     updated: list[str] = field(default_factory=list)
     db_changed: bool = False
 
@@ -100,7 +103,7 @@ def installed_editions(target, specs, chdman=None):
     return matches
 
 
-def choose_release(releases, targets, platform, rule, *, local, chdman):
+def choose_release(releases, targets, platform, rule, *, local, chdman, folder, result):
     if rule:
         matches = [release for release in releases if release["id"] == str(rule["emugif_id"])]
         if len(matches) != 1:
@@ -120,6 +123,7 @@ def choose_release(releases, targets, platform, rule, *, local, chdman):
         raise ValueError("卡上版本无法用清单校验确认，请配置 EmuGIF ID")
     current = [(release, specs) for release, specs in editions
                if any(id(spec) in recognized for spec, recognized in zip(specs, installed))]
+    result.installed_releases = sorted({release["id"] for release, _ in current})
     keys = {release_key(release) for release, _ in current}
     if len(keys) != 1:
         raise ValueError("卡上文件对应多个发布分支，请配置 EmuGIF ID")
@@ -133,6 +137,17 @@ def choose_release(releases, targets, platform, rule, *, local, chdman):
         return release, specs
     same_branch = [(other, details) for other, details in editions
                    if other.get("publishTime", 0) >= published and release_key(other) == key]
+    latest = max(other["publishTime"] for other, _ in same_branch)
+    newest = [item for item in same_branch if item[0]["publishTime"] == latest]
+    if len(newest) == 1:
+        newest_release, newest_specs = newest[0]
+        result.latest_release = newest_release["id"]
+        if local is not None:
+            result.missing_latest = [
+                {"rom_path": target.relative_to(folder).as_posix(), "extension": spec["extension"], "size": spec["size"]}
+                for target, spec, recognized in zip(targets, newest_specs, installed)
+                if id(spec) not in recognized and not local.get(id(spec))
+            ]
     if local is not None:
         same_branch = [(other, details) for other, details in same_branch
                        if all(id(spec) in recognized or local.get(id(spec))
@@ -271,7 +286,8 @@ def update_game(args, db, folder, platform, releases, local, rule, game, rels, r
     targets = target_paths(args, db, folder, game, rels)
     if not rule:
         releases = [release for release in releases if rom_sync.same_game(game, release)]
-    release, specs = choose_release(releases, targets, platform, rule, local=local, chdman=args.chdman)
+    release, specs = choose_release(releases, targets, platform, rule, local=local, chdman=args.chdman,
+                                    folder=folder, result=result)
     result.release = release["id"]
     remote = rule.get("baidu_paths", [None] * len(targets))
     if len(remote) != len(targets):
@@ -279,7 +295,7 @@ def update_game(args, db, folder, platform, releases, local, rule, game, rels, r
     pending = [(target, spec, path) for target, spec, path in zip(targets, specs, remote)
                if not installed_editions(target, [spec], args.chdman)]
     if not pending:
-        result.status = "已匹配"
+        result.status = "新版缺少来源" if result.missing_latest else "已匹配"
         if args.apply:
             for target in targets:
                 result.db_changed |= rom_sync.refresh_rom_hash(game, folder, target)
@@ -366,12 +382,16 @@ def collect_updates(args, settings, root, db_root, *, on_updated=None, on_candid
                 if game["consoleType"] == platform and not HACK_TITLE.search(game["title"])]
     local = index_local(args.directory, releases, args.max_mib * rom_sync.BUFFER_SIZE) if args.directory else None
     results = []
+    stopped_after = None
     with ExitStack() as locks:
         locks.enter_context(rom_sync.update_lock(args.roms_root) if args.apply else nullcontext())
         locks.enter_context(rom_sync.update_lock(db_path.parent, rom_sync.JSONDB_LOCK) if args.apply else nullcontext())
         db = rom_sync.read_settings(db_path)
         _, cards = collection.read_collection(folder)
-        groups = Counter(frozenset(collection.path_key(path) for path in game_paths(game)) for game in cards)
+        groups = defaultdict(list)
+        for card_game in cards:
+            keys = frozenset(map(collection.path_key, game_paths(card_game)))
+            groups[keys].append(card_game["game"])
         owners = defaultdict(int)
         for game in db["games"]:
             for key in set(map(collection.path_key, game_paths(game))):
@@ -386,8 +406,11 @@ def collect_updates(args, settings, root, db_root, *, on_updated=None, on_candid
                     or any(rom_sync.is_hack_directory(part) for path in rels for part in path.split("/")[:-1])):
                 result.status = "已排除"
                 continue
-            if not keys or groups[keys] != 1 or any(owners[key] != 1 for key in keys):
+            if not keys or len(groups.get(keys, ())) != 1 or any(owners[key] != 1 for key in keys):
                 result.status, result.reason = "跳过", "Pegasus / JSONDB 路径缺失、重复或不一致"
+                continue
+            if stopped_after is not None:
+                result.status, result.reason = "未执行", f"批次已暂停，待补备份：{stopped_after}"
                 continue
             try:
                 update_game(args, db, folder, platform, releases, local, rules.get(result.id, {}), game, rels, result,
@@ -398,10 +421,12 @@ def collect_updates(args, settings, root, db_root, *, on_updated=None, on_candid
             if result.db_changed:
                 rom_sync.save_catalog(db_path, db)
             if on_updated and result.status == "已更新":
+                title, = groups[keys]
                 try:
-                    on_updated(folder, platform, game, db)
+                    on_updated(folder, platform, title, db)
                 except FILE_ERRORS as error:
-                    result.status, result.reason = "失败", f"NAS 备份待重试：{error}"
+                    result.status, result.reason = "待补备份", f"NAS 备份待重试（Pegasus 标题：{title}）：{error}"
+                    stopped_after = title
         for paths in groups:
             unknown = sorted(path for path in paths if path not in owners)
             if unknown:
@@ -414,8 +439,13 @@ def collect_updates(args, settings, root, db_root, *, on_updated=None, on_candid
     for result in results:
         release = f" [EmuGIF {result.release}]" if result.release else ""
         reason = f"：{result.reason}" if result.reason else ""
-        if result.status == "失败" and result.updated:
+        if result.status in {"失败", "待补备份"} and result.updated:
             reason += "。已写入：" + ", ".join(result.updated)
+        if result.missing_latest:
+            missing = "，".join(f"{item['rom_path']}（{item['extension']}，{item['size']} 字节）"
+                               for item in result.missing_latest)
+            reason += (f"。卡上匹配 EmuGIF {', '.join(result.installed_releases)}，"
+                       f"同分支最新 EmuGIF {result.latest_release} 缺少来源：{missing}")
         print(f"[{result.status}] {result.game}{release}{reason}")
     counts = Counter(result.status for result in results)
     print("汇总：" + "，".join(f"{status} {count}" for status, count in counts.items()))
@@ -424,4 +454,4 @@ def collect_updates(args, settings, root, db_root, *, on_updated=None, on_candid
 
 def update_folder(args, settings, root, db_root, *, on_updated=None):
     results = collect_updates(args, settings, root, db_root, on_updated=on_updated)
-    return int(any(result.status == "失败" for result in results))
+    return int(any(result.status in {"失败", "待补备份"} for result in results))

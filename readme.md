@@ -74,7 +74,7 @@ py -3 .\tf_updater.py verify dc --game '樱花大战1' --game '樱花大战2 愿
 
 在本地 `tf_updater.json` 加上 `"nas_root": "Z:\\myroms"` 和 `"nas_folders": {"ss": "saturn", "dc": "dreamcast", "ps": "ps1", "snes": "snes"}`，按实际挂载位置调整。NAS 的目标机种目录需已存在，未指定映射时沿用卡上的机种目录名。也可在命令行指定 `--nas-root` 和 `--nas-folder ss=saturn`。
 
-设置后，`update --apply`、`update-json --apply` 和 `update-folder --apply` 会在卡上游戏通过 Pegasus 和 JSONDB 检查后同步 ROM。`update-folder` 同步本次成功换版的条目。需要单独补备份或重试时，用 `backup` 指定卡上的完整 Pegasus 标题。`--no-nas` 可让一次更新仅写卡。
+设置后，`update --apply`、`update-json --apply` 和 `update-folder --apply` 会在卡上游戏通过 Pegasus 和 JSONDB 检查后同步 ROM。`update-folder` 遇到备份失败会暂停后续换版，汇总列出已写卡的文件、待补备份的游戏和未执行的条目。用 `backup` 指定卡上的完整 Pegasus 标题补备份，再重新预览剩余游戏。没有 NAS 的机器可省略 `nas_root`，CLI 也可用 `--no-nas` 让一次更新仅写卡。
 
 ```powershell
 py -3 .\tf_updater.py backup ss --game '格兰蒂亚 PS文本移植 v1.1 [简]'
@@ -134,6 +134,8 @@ py -3 .\tf_updater.py update-folder 'F:\roms\PS1' --from-dir 'E:\Downloads' --ap
 ```
 
 目录可以写成 `PS1` 或 TF 卡上的绝对路径。用 `--refresh` 会抓取该机种的全部清单并更新本地缓存，再执行预览或写卡。需要限制刷新范围时加 `--pages`。`--from-dir` 递归扫描本地下载目录，校验匹配的文件后，只在本地已备齐的同分支版本中选择新版。省略 `--from-dir` 时，可使用 EmuGIF 的 HTTPS 直链或「我的网盘」已授权路径。
+
+同分支最新版缺少本地文件时，预览会列出卡上匹配的 EmuGIF ID、最新发布 ID、卡上对应的 ROM 路径，以及所需文件的格式和大小。如果本地有已备齐的中间版本，仍可预览该版本的更新。没有可执行更新时会显示「新版缺少来源」。
 
 批量更新会同时检查 Pegasus 和 JSONDB 文件路径。自动选版要求先用校验值认出卡上的版本，再按同名、语言、汉化发布者和发布日期选同一分支的新版。卡上的 CHD 如果重新压缩过，可以添加 `--chdman 'E:\retro\chdman\chdman.exe'`，用通过完整性验证的光盘 SHA-1 识别当前版本。卡上版本无法识别、清单缺少发布信息或需要指定分支时，可在本地 `tf_updater.json` 添加 `folder_updates`（与 `roms_root` 同级）。
 
@@ -815,7 +817,13 @@ tool_timeout_sec = 900
 1. 调用 `preview_platform_update`，传入 `platform`。可用 `download_subdir` 限定扫描范围，相对于 `download_dir`，默认扫描整个下载目录。
 2. 预览沿用 `update-folder` 的配置和匹配规则，包括 `folder_updates` 中的排除项及指定版本。自动选版要求能识别卡上版本并找到同一发布分支的本地资源。默认清单可按机种自动选用，例如 `emugif_catalog_gba.json`。摘要返回候选和跳过数量及最多五项示例，逐条结果留在本机日志。
 3. 用同一个 `apply_rom_update` 执行预览的 `plan_id`。加锁后复核配置、下载文件、卡上目标和 NAS 目标。仅写入预览选定的版本，保留现有路径和条目。多盘先校验并暂存所需盘，再逐盘替换，已有 M3U 随盘文件一并回读和同步。
-4. 若某款写入、回读或备份失败，暂停后续游戏。摘要返回失败阶段和已经写入、校验及备份的数量。处理问题后重新预览剩余 ROM，若只有 NAS 未完成可用 CLI 的 `backup` 单独补同步。
+4. 若某款写入、回读或备份失败，暂停后续游戏。摘要返回失败阶段和已经写入、校验及备份的数量。处理问题后重新预览剩余 ROM。若只有 NAS 未完成，摘要会给出 `backup_pending`，可用下面的入口单独补同步。
+
+预览摘要中的 `games_missing_latest` 统计同分支最新版缺少本地来源的游戏数。`missing_latest_sample` 列出最多五款及缺失文件，完整结果在日志中。
+
+### 补做 NAS 备份
+
+调用 `backup_roms` 并传入 `platform` 和 `game`（完整 Pegasus 标题，换版失败时可用 `backup_pending`）。默认只预览，确认后传 `apply: true` 同步并回读。工具每次都会重新校验卡上的 Pegasus、ROM 和 JSONDB，多盘包含 M3U 和所有引用的盘。可在新会话中使用，无需原换版计划或下载文件。
 
 ## 后续 TODO
 
@@ -829,7 +837,7 @@ tool_timeout_sec = 900
 
 - [ ] 支持查询和修改 Pegasus 条目。按机种和 ROM 相对路径唯一定位，首批开放标题、排序名、简介和开发商。预览字段差异，写入时保留注释、自定义字段和其他条目，备份后替换文件，并同步 JSONDB 中对应的条目。
 - [ ] 支持查询 EmuGIF 发布和预览新增导入，复用 `update` 和 `update-folder` 的匹配及校验。补上候选版本比较和单独的清单刷新入口。
-- [ ] 用实际 TF 卡验证 MCP 批量和多盘更新，补上从部分写入或备份失败状态直接恢复的入口。
+- [ ] 用实际 TF 卡验证 MCP 批量和多盘更新，补上从卡上部分写入状态直接恢复的入口。
 
 ### 其他计划
 

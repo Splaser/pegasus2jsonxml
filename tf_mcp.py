@@ -196,9 +196,16 @@ class Updater:
         counts = Counter(result.status for result in results)
         sample = [{"game": game.title[:100], "emugif_id": game.release_id, "roms": len(game.replacements)}
                   for game in plan.games[:5]]
+        missing_latest = [result for result in results if result.missing_latest]
         summary = {"platform": platform, "counts": dict(counts), "games": len(plan.games),
                    "roms": sum(len(game.replacements) for game in plan.games),
-                   "nas": plan.nas is not None, "sample": sample}
+                   "nas": plan.nas is not None, "sample": sample,
+                   "games_missing_latest": len(missing_latest),
+                   "missing_latest_sample": [
+                       {"game": result.game, "installed_emugif_ids": result.installed_releases,
+                        "latest_emugif_id": result.latest_release, "missing": result.missing_latest}
+                       for result in missing_latest[:5]
+                   ]}
         if not plan.games:
             return {"status": "no_updates", "log": f"{identifier}.log", **summary}
         return self.result(identifier, "ready", **summary)
@@ -325,7 +332,11 @@ class Updater:
                                             before_sync=lambda: check_stamps({backup_target: plan.stamps[backup_target]}))
                         plan.applied = True
                 except Exception as error:
-                    return self.failure(identifier, stage, error)
+                    result = self.failure(identifier, stage, error)
+                    if stage == "nas":
+                        return {**result, "status": "partial", "game": plan.title, "roms_verified": 1,
+                                "nas_verified": False, "backup_pending": plan.title}
+                    return result
         return self.result(identifier, "applied", game=plan.title, roms_verified=1, nas_verified=nas is not None)
 
     def apply_platform(self, identifier, plan):
@@ -404,8 +415,34 @@ class Updater:
                     if counts["roms_written"] or counts["games_verified"]:
                         plan.outcome = "partial"
                         result["status"] = "partial"
+                    if stage == "nas":
+                        result["backup_pending"] = current.title
                     return {**result, **counts, "game": current.title[:100] if current else None}
         return self.result(identifier, "applied", platform=plan.platform, **counts)
+
+    def backup(self, platform, game, *, apply=False):
+        identifier = uuid4().hex
+        filename = f"{identifier}.log"
+        with (self.logs / filename).open("x", encoding="utf-8") as log:
+            with redirect_stdout(log), redirect_stderr(log):
+                print(datetime.now(timezone.utc).isoformat(), "backup", platform, game, apply)
+                try:
+                    if not game.strip():
+                        raise ValueError("请提供完整的 Pegasus 游戏标题")
+                    settings = rom_sync.read_settings(self.config)
+                    self.check_log_location(settings)
+                    args = self.update_args(settings)
+                    code = PLATFORMS[platform]
+                    folder = rom_sync.destination_dir(args, {"consoleType": code})
+                    nas = nas_backup.destination(args, settings, folder, code)
+                    if nas is None:
+                        raise ValueError("请设置 nas_root 后再补备份")
+                    db_path = collection.collection_db(self.path(settings, "jsondb_dir"), folder, code)
+                    manifests = nas_backup.sync_collection(args.roms_root, folder, nas, db_path, (game,), apply=apply)
+                except Exception as error:
+                    return self.failure(identifier, "backup", error)
+        return {"status": "backed_up" if apply else "ready", "platform": platform, "game": game,
+                "files": len(manifests[game]), "nas_verified": apply, "log": filename}
 
     @staticmethod
     def result(identifier, status, **fields):
@@ -415,7 +452,11 @@ class Updater:
         traceback.print_exc()
         message = (str(error).splitlines() or [type(error).__name__])[0][:200]
         status = "stale" if isinstance(error, StalePlan) else "failed"
-        if stage in {"verify", "nas"} or (status == "failed" and stage == "write"):
+        if stage == "backup":
+            return {"status": status, "stage": stage, "message": message, "log": f"{identifier}.log"}
+        if stage == "nas":
+            message += "。TF 卡已回读通过，可用 backup_roms 单独补备份"
+        elif stage == "verify" or (status == "failed" and stage == "write"):
             message += "。可能已写入部分目标，修复后请重新预览"
         return self.result(identifier, status, stage=stage, message=message)
 
@@ -446,6 +487,11 @@ def main():
     async def apply_rom_update(plan_id: str) -> str:
         """Apply a single-game or platform plan from this session after the user approves its preview."""
         return json.dumps(updater.apply(plan_id), ensure_ascii=False, separators=(",", ":"))
+
+    @server.tool(structured_output=False)
+    async def backup_roms(platform: Platform, game: str, apply: bool = False) -> str:
+        """Preview a NAS backup for an exact Pegasus title, or sync after approval with apply=true."""
+        return json.dumps(updater.backup(platform, game, apply=apply), ensure_ascii=False, separators=(",", ":"))
 
     server.run(transport="stdio")
 

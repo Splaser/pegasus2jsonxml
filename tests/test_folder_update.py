@@ -31,7 +31,7 @@ class FolderUpdateTest(unittest.TestCase):
         self.target.mkdir(parents=True)
         self.meta = self.target / "metadata.pegasus.txt"
         self.db = self.db_root / f"{folder.lower()}.json"
-        self.original_meta = f"collection: {folder}\n\n" + "\n".join(
+        self.original_meta = f"collection: {folder}\nlaunch: emulator {{file.path}}\n\n" + "\n".join(
             f"game: {game['game']}\n" + "".join(f"file: {path}\n" for path in game["roms"])
             for game in (card_games or games)
         )
@@ -93,6 +93,7 @@ class FolderUpdateTest(unittest.TestCase):
         self.assertIn("[可更新] Game [EmuGIF 2]", preview)
         self.assertIn("[未收录] Unlisted.gba", preview)
         self.assertIn("卡上缺 ROM", preview)
+        self.assertIn("同分支最新 EmuGIF 4 缺少来源：Library.zip（gba，12 字节）", preview)
         self.assertEqual(library.read_bytes(), before)
         result = self.command("--from-dir", str(self.incoming), "--apply")
         self.assertIn("[已更新] Game [EmuGIF 2]", result)
@@ -104,9 +105,42 @@ class FolderUpdateTest(unittest.TestCase):
         self.assertEqual((self.target / "FireRed.gba").read_bytes(), b"custom")
         self.assertEqual((self.target / "old hack" / "Modified.gba").read_bytes(), b"custom hack")
         self.assertFalse(list(self.target.glob("*.bak")))
-        self.assertIn("[已匹配] Game [EmuGIF 2]", self.command("--from-dir", str(self.incoming), "--apply"))
+        preview = self.command("--from-dir", str(self.incoming))
+        self.assertIn("[新版缺少来源] Game [EmuGIF 2]", preview)
+        self.assertIn("卡上匹配 EmuGIF 2，同分支最新 EmuGIF 4", preview)
+        (self.incoming / "latest.gba").write_bytes(b"newer remote")
+        self.assertIn("[已更新] Game [EmuGIF 4]", self.command("--from-dir", str(self.incoming), "--apply"))
+        self.assertIn("[已匹配] Game [EmuGIF 4]", self.command("--from-dir", str(self.incoming)))
         updated, *_ = json.loads(self.db.read_text(encoding="utf-8"))["games"]
         self.assertEqual(updated["rom_hashes"][0]["sha256_full"], hashlib.sha256(library.read_bytes()).hexdigest())
+
+    def test_stops_after_nas_failure_and_leaves_later_games_for_another_run(self):
+        first = self.game("first", "First", "first.gba")
+        second = self.game("second", "Second", "second.gba")
+        self.setup_collection("GBA", [first, second], card_games=[{**first, "game": "First on card"}, second])
+        config = rom_sync.read_settings(self.config)
+        config["nas_root"] = "nas"
+        rom_sync.save_catalog(self.config, config)
+        (self.root / "nas" / "GBA").mkdir(parents=True)
+        releases = []
+        for title, identifier, filename in (("First", 1, "first.gba"), ("Second", 3, "second.gba")):
+            (self.target / filename).write_bytes(b"old data")
+            (self.incoming / filename).write_bytes(b"new data")
+            releases.extend([self.release(title, identifier, "gba", "gba", [b"old data"], published=10),
+                             self.release(title, identifier + 1, "gba", "gba", [b"new data"], published=20)])
+        rom_sync.save_catalog(self.catalog, {"games": releases})
+        flags = ("--from-dir", str(self.incoming), "--apply")
+        with patch("tf_updater.nas_backup.sync", side_effect=OSError("offline")) as sync:
+            output = self.command(*flags, expected=1)
+        sync.assert_called_once()
+        self.assertIn("[待补备份] First", output)
+        self.assertIn("Pegasus 标题：First on card", output)
+        self.assertIn("已写入：first.gba", output)
+        self.assertIn("[未执行] Second", output)
+        self.assertEqual((self.target / "first.gba").read_bytes(), b"new data")
+        self.assertEqual((self.target / "second.gba").read_bytes(), b"old data")
+        self.assertIn("[已更新] Second", self.command(*flags, "--no-nas"))
+        self.assertEqual((self.target / "second.gba").read_bytes(), b"new data")
 
     def test_multidisc_requires_all_sources_and_preserves_playlist(self):
         self.setup_collection("PS1", [self.game("multi", "Game", "Game.m3u", "b.chd", "a.chd")], rules={

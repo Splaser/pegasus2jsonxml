@@ -82,3 +82,11 @@ def sync(card, nas, manifests, *, apply=True, before_sync=None):
             before_sync()
         for title, manifest in manifests.items():
             sync_game(card.resolve(), nas, title, manifest, apply=apply)
+
+
+def sync_collection(card_root, folder, nas, db_path, names, *, apply):
+    with rom_sync.update_lock(card_root) if apply else nullcontext():
+        manifests = pegasus_verify.verify_collection(folder, names=names, db=rom_sync.read_settings(db_path),
+                                                     fingerprints=True)
+        sync(folder, nas, manifests, apply=apply)
+    return manifests

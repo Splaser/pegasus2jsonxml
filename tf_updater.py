@@ -208,10 +208,7 @@ def backup_card(args, settings):
         raise ValueError("请设置 nas_root 或传入 --nas-root")
     jsondb = setting_path(args, settings, "jsondb_dir", rom_sync.PROJECT_ROOT / "jsondb")
     db_path = collection.collection_db(jsondb, folder, args.platform)
-    with card_lock_if_apply(args):
-        manifests = pegasus_verify.verify_collection(folder, names=args.game, db=rom_sync.read_settings(db_path),
-                                                     fingerprints=True)
-        nas_backup.sync(folder, nas, manifests, apply=args.apply)
+    nas_backup.sync_collection(args.roms_root, folder, nas, db_path, args.game, apply=args.apply)
     return 0
 
 
@@ -408,8 +405,8 @@ def main(argv=None):
             db_root = setting_path(args, settings, "jsondb_dir", rom_sync.PROJECT_ROOT / "jsondb")
             callback = None
             if args.apply and nas_backup.configured(args, settings):
-                def callback(folder, platform, game, db):
-                    backup_updated_game(args, settings, folder, platform, game["game"], db)
+                def callback(folder, platform, title, db):
+                    backup_updated_game(args, settings, folder, platform, title, db)
             return folder_update.update_folder(args, settings, rom_root(args, settings), db_root, on_updated=callback)
         if args.command == "scrape":
             args.roms_root = rom_root(args, settings)
